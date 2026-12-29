@@ -1,0 +1,1759 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>経営の1画面（架空データ）</title>
+<!--
+部品4：経営の1画面。build_page.py の render が、下の目印（1か所）に payload を入れる。
+あいまい（選んだ解釈。全文は build_page.py の冒頭）：
+・符号は差と効果に付ける。水準（着地、予算など）はプラスの記号を省く。丸めて0.0なら符号なし。
+・けた区切りは入れない。
+・backtest は payload の単位（億円）のまま小数2桁で出す。二重の丸めをしないため。
+・「内訳が未提出の要因」は affects.factors に入っている other 以外の要因とした。
+・「9月締め」の月は close_label から読む。読めなければ closed_months から出す（第1期＝4月）。
+・hold では過去の外れも含め、金額を1つも出さない。
+・指標の差は、売上高・売上総利益・営業利益は上がると「改善」、材料費率・回転日数は上がると「悪化」。丸めて0なら言葉なし。
+・差の理由の右側は、いつもどれかの要因の会社別を出す（開いたときは売価・値引）。
+-->
+<style>
+:root{
+  color-scheme:light dark;
+  --bg:#f3f4f6; --panel:#ffffff; --text:#1a1f26; --sub:#46515e; --line:#c3cad3; --soft:#e8ebef;
+  --accent:#1d4d7a; --on-accent:#ffffff; --neg:#9c3524; --pos:#17635a; --level:#5a6878;
+}
+@media (prefers-color-scheme:dark){
+  :root{
+    --bg:#12161b; --panel:#1b2028; --text:#e9edf1; --sub:#b7c0cb; --line:#465160; --soft:#28303a;
+    --accent:#93bce2; --on-accent:#0f141a; --neg:#eba193; --pos:#84d1c2; --level:#93a0ae;
+  }
+}
+*{box-sizing:border-box}
+html{font-size:17px;-webkit-text-size-adjust:100%;text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--text);font-family:"Hiragino Sans","Yu Gothic UI",Meiryo,sans-serif;font-size:17px;line-height:1.55;overflow-wrap:anywhere}
+.wrap{max-width:1256px;margin:0 auto;padding:10px 20px 40px}
+h1{font-size:22px;line-height:1.3;margin:0}
+h2{font-size:19px;line-height:1.3;margin:0}
+h3{font-size:17px;line-height:1.4;margin:0}
+p{margin:0}
+ul{margin:0;padding:0;list-style:none}
+button{font:inherit;color:inherit}
+.small{font-size:14px;color:var(--sub)}
+.n{font-variant-numeric:tabular-nums;white-space:nowrap}
+.neg,.bad{color:var(--neg)}
+.pos,.good{color:var(--pos)}
+.b{font-weight:700}
+.word{font-size:14px;font-weight:700;margin-left:2px;white-space:nowrap}
+.badge,.tag{display:inline-block;border:1px solid var(--text);border-radius:2px;padding:0 8px;font-size:14px;font-weight:700;line-height:1.6;white-space:nowrap;vertical-align:middle}
+.tag{border-style:dashed;margin-left:6px}
+.state{border-width:2px;font-size:16px}
+
+.top{display:flex;flex-wrap:wrap;align-items:center;gap:4px 20px;padding:2px 0 8px;border-bottom:2px solid var(--text)}
+.meta{display:flex;flex-wrap:wrap;align-items:center;gap:2px 18px;font-size:16px}
+.statusline{display:flex;flex-wrap:wrap;align-items:center;gap:2px 8px;font-size:16px;margin-left:auto}
+.lists{flex-basis:100%;font-size:16px}
+.lists .lst{display:flex;flex-wrap:wrap;gap:4px 8px;align-items:baseline;max-height:5.4em;overflow:auto}
+.lists .lst li{border:1px solid var(--line);border-radius:2px;padding:0 6px;font-size:14px}
+
+section{background:var(--panel);border:1px solid var(--line);border-radius:4px;padding:10px 20px 12px;margin-top:10px}
+.sec-head{display:flex;flex-wrap:wrap;align-items:center;gap:2px 8px;margin-bottom:8px}
+.note{font-size:14px;color:var(--sub);margin-top:8px}
+.holdbox{border:2px solid var(--text);border-radius:4px;padding:8px 12px;font-weight:700;display:inline-block}
+.holdbig{font-size:46px;font-weight:700;line-height:1.2}
+
+/* 1 着地 */
+.s1{display:grid;grid-template-columns:minmax(384px,1.1fr) minmax(340px,1.1fr) minmax(330px,0.95fr);gap:10px 28px;align-items:start}
+.toggle{display:flex;flex-wrap:wrap;gap:8px}
+.toggle button{min-height:44px;min-width:80px;padding:0 14px;border:1px solid var(--accent);border-radius:4px;background:var(--panel);cursor:pointer}
+.toggle button[aria-pressed="true"]{background:var(--accent);color:var(--on-accent);font-weight:700;text-decoration:underline;text-underline-offset:4px}
+button:focus-visible,[tabindex]:focus-visible{outline:3px solid var(--text);outline-offset:2px}
+.big{display:flex;align-items:baseline;flex-wrap:wrap;gap:0 8px;margin-top:2px}
+.big .num{font-size:72px;font-weight:700;line-height:1.08;font-variant-numeric:tabular-nums}
+.big .unit{font-size:24px;font-weight:700}
+.caselab{font-size:16px;margin-top:8px}
+.rng{position:relative;height:110px;margin:4px 104px 0}
+.rng .axis{position:absolute;left:-104px;right:-104px;top:62px;height:8px;background:var(--soft)}
+.rng .band{position:absolute;top:58px;height:16px;background:var(--level);min-width:2px}
+.rng .tick{position:absolute;top:52px;height:28px;width:0;border-left:2px solid var(--text)}
+.rng .tick.sel{border-left-width:5px;margin-left:-2px}
+.rng .tick.bud{border-left:3px dashed var(--text);top:52px;height:32px}
+.rng .lab{position:absolute;white-space:nowrap;font-size:16px;line-height:22px;font-variant-numeric:tabular-nums}
+.rng .lab.sel{font-weight:700;text-decoration:underline;text-underline-offset:3px}
+.rng .lab.c{transform:translateX(-50%)}
+.rng .lab.r{transform:translateX(-100%);padding-right:6px}
+.rng .lab.l{padding-left:6px}
+.rng .r1{top:0}
+.rng .r2{top:26px}
+.rng .r3{top:86px}
+.side table{font-size:14px;margin-bottom:2px}
+.side th,.side td{padding:11px 8px}
+.side caption{font-size:14px;color:var(--sub);text-align:left;padding:6px 0 2px;font-weight:600}
+
+/* 橋（横棒） */
+.wf-row{display:grid;grid-template-columns:13em 1fr 7.2em;gap:14px;align-items:center;min-height:30px}
+.tight th,.tight td{padding:8px 6px}
+.tight thead th,.tight tbody th{white-space:normal;vertical-align:bottom}
+.tight th,.tight td{padding-left:3px;padding-right:3px}
+.tight tbody th{min-width:5.6em}
+.side .tw th,.side .tw td{padding-left:4px;padding-right:4px}
+.wf-row .lb{font-size:16px}
+.wf-row .vl{text-align:right;font-weight:700}
+.wf-row.lv .lb{font-weight:700}
+.trk{position:relative;height:18px;background:var(--soft)}
+.bar{position:absolute;top:0;bottom:0;min-width:2px}
+.bar.level{background:var(--level)}
+.bar.neg{background:var(--neg)}
+.bar.pos{background:var(--pos)}
+.bar.short{border:2px dashed var(--text);background:transparent}
+.bar.trial-bar{border:2px dashed var(--level);background:transparent}
+.bar.pos.trial-bar{border-color:var(--pos,#17635A);min-width:6px}
+.zero{position:absolute;left:50%;top:-4px;bottom:-4px;width:0;border-left:1px solid var(--text)}
+
+/* 表 */
+.tw{overflow-x:auto;overflow-y:hidden;max-width:100%}
+table{border-collapse:collapse;width:100%;font-size:16px}
+th,td{padding:10px 12px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+th:first-child,td:first-child{text-align:left}
+thead th{font-size:14px;color:var(--sub);font-weight:600}
+tbody th{font-weight:600}
+.fxbox{margin-top:10px;border-top:1px solid var(--line);padding-top:8px}
+.fxt{font-size:14px;width:100%;margin:2px 0}
+.fxt th,.fxt td{padding:4px 6px}
+.fxt th[scope=row]{white-space:normal;min-width:5.2em}
+.fxt th.firm[scope=row]{white-space:nowrap}
+.side table.fxt th,.side table.fxt td{padding:4px 5px}
+@media (min-width:1241px){.s1{grid-template-columns:minmax(384px,1.1fr) minmax(330px,.92fr) minmax(384px,1.1fr)}}
+.side .fxbox{border-top:0;margin-top:0;padding-top:0}
+.fxt td:last-child{white-space:nowrap}
+@media (max-width:760px){.fxt{font-size:13px}.fxt th,.fxt td{padding:4px 2px}}
+@media (max-width:385px){.fxt{font-size:12px}.fxt td:last-child{white-space:normal}.misst{font-size:13px}}
+.fxw{font-size:13px;margin-bottom:10px}
+.fxw th,.fxw td{padding:7px 3px}
+.fxw tbody th{min-width:0;font-weight:400}
+.fxw .b th{font-weight:700}
+.misst{font-size:14px;margin-top:6px}
+.misst th,.misst td{padding:4px 3px;white-space:normal}
+@media (min-width:1241px){.split th,.split td{padding-left:2px;padding-right:2px;font-size:14px}}
+.points .nb+.nb{margin-left:4px}
+.fw{font-weight:inherit;white-space:nowrap}
+.fxw thead th{font-size:12px;white-space:nowrap}
+.casebox .go,.fxbox .go,.side .go{min-height:0;padding:0;border:0;background:none;color:var(--accent);font-size:14px;text-decoration:underline;position:relative}
+.casebox .go::after,.fxbox .go::after,.side .go::after{content:"";position:absolute;inset:-11px 0}
+caption{caption-side:top;text-align:left;font-size:16px;font-weight:600;padding:4px 0}
+
+/* 4 差の理由 */
+.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px 24px;align-items:start}
+.bli{display:grid;grid-template-columns:minmax(0,1fr) 7.2em;gap:10px;align-items:center;border:2px solid transparent;border-bottom:1px solid var(--line);padding-right:8px}
+.brow{display:grid;grid-template-columns:9.6em 1fr;gap:10px;align-items:center;width:100%;min-height:50px;padding:5px 8px;border:0;background:transparent;text-align:left;border-radius:0}
+button.brow{cursor:pointer}
+button.brow:hover{background:var(--soft)}
+.bli.on{border:2px solid var(--accent);background:var(--soft)}
+.bli.on .brow{font-weight:700}
+.bli .vl{text-align:right;font-weight:700}
+/* 右の欄は、区切り線と余白の25pxだけ狭い。左も同じだけ空け、同じ金額の棒を同じ長さにする */
+.s4>div:first-child{padding-right:25px}
+.brow .sub,.wf-row .sub{display:block;font-size:13px;color:var(--sub);font-weight:400;line-height:1.35}
+.brow .lb{font-size:16px}
+.crumbs{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;margin:6px 0;font-size:16px}
+.crumbs button{min-height:44px;min-width:44px;padding:0 12px;border:1px solid var(--accent);border-radius:4px;background:var(--panel);cursor:pointer}
+.crumbs .cur{font-weight:700;border-bottom:2px solid var(--text);padding:0 2px}
+.pane{border-left:1px solid var(--line);padding-left:24px;min-width:0}
+.pane h3:focus{outline:3px solid var(--text);outline-offset:2px}
+/* 押せる数字：見た目は文字のまま、押せる広さを44pxにする */
+.numb{display:inline-block;border:0;background:transparent;margin:0;padding:0;font:inherit;font-variant-numeric:tabular-nums;white-space:nowrap;text-align:inherit;cursor:pointer;border-radius:3px;
+  text-decoration:underline dotted 1px;text-underline-offset:4px}
+/* 上下の行と重なると、別の数字の根拠が開いてしまう。広げるのは、1行に1つだけ並ぶ所に限る */
+td .numb,.bli .vl .numb{padding-block:9px;margin-block:-9px;padding-block:max(0px,calc((44px - 1lh)/2));margin-block:min(0px,calc((1lh - 44px)/2))}
+.cust li .numb{padding-block:6px;margin-block:-6px}
+.basis .use .numb{padding-block:7px;margin-block:-7px}
+.numb:hover{background:var(--soft)}
+.rng .lab.numb{font-size:16px}
+.basis{position:fixed;z-index:20;top:0;right:0;bottom:0;width:min(440px,100%);overflow:auto;overscroll-behavior:contain;background:var(--panel);border-left:3px solid var(--accent);padding:14px 20px 28px;box-shadow:0 0 24px rgba(0,0,0,.28)}
+.basis[hidden]{display:none}
+.basis .bar2{display:flex;gap:8px;justify-content:flex-end;margin-bottom:6px}
+.basis .bar2 button,.go{min-height:44px;padding:0 14px;border:1px solid var(--accent);border-radius:4px;background:var(--panel);cursor:pointer}
+.basis .bar2{flex-wrap:wrap}
+.basis h2:focus{outline:none}
+.basis .bigv{font-size:30px;font-weight:700;line-height:1.4;font-variant-numeric:tabular-nums}
+.basis dt{font-size:14px;font-weight:700;color:var(--sub);margin-top:12px}
+.basis dd{margin:2px 0 0;font-size:16px}
+.basis .use{display:grid;grid-template-columns:1.4em minmax(0,1fr) auto;gap:0 6px;border-bottom:1px solid var(--line);padding:7px 0;font-size:15px;align-items:baseline}
+.basis .use .numb{font-weight:700}
+.sum3{display:grid;grid-template-columns:minmax(0,1.05fr) minmax(0,1fr) minmax(0,1.15fr);gap:4px 24px}
+.sum3>div{min-width:0;border-left:3px solid var(--accent);padding-left:10px}
+.sum3 h3{font-size:15px;color:var(--sub)}
+.sum3 p{font-size:15px;line-height:1.55}
+.sum3 .key{font-size:23px;font-weight:700;line-height:1.35}
+.sum3 p:not(.key) .numb{font-weight:700}
+.sum-foot{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;margin-top:6px}
+.go{font-size:15px}
+.jump{position:relative;padding:0;border:0;background:none;color:var(--accent);font-size:14px;text-decoration:underline;cursor:pointer}
+.jump::after{content:"";position:absolute;inset:-11px 0}
+.cardno{font-size:13px;color:var(--sub)}
+.period{font-size:14px;border:1px solid var(--line);border-radius:4px;padding:4px 10px;margin:6px 0}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.nb{white-space:nowrap}
+.short{font-size:20px;font-weight:700;margin-top:2px}
+.casebox{min-height:72px;margin-top:4px}
+.kpi th:first-child{position:sticky;left:0;background:var(--panel)}
+.hint{font-size:16px;color:var(--sub);padding:10px 0}
+
+/* 5 */
+.flowbox{container-type:inline-size}
+.flow{display:flex;flex-wrap:nowrap;align-items:stretch;gap:6px}
+.flow .cell{flex:0 1 auto;border:1px solid var(--line);border-radius:4px;padding:6px 8px;min-width:min-content}
+.flow .cell .k{font-size:14px;color:var(--sub);display:block}
+.flow .cell .v{font-size:19px;font-weight:700;white-space:nowrap}
+.flow .arw{flex:0 0 auto;align-self:center;font-size:16px}
+@container (max-width:550px){
+  .flow{flex-direction:column;gap:0}
+  .flow .arw{display:none}
+  .flow .cell{display:flex;justify-content:space-between;align-items:baseline;gap:10px;border-width:0 0 1px 0;border-radius:0;padding:8px 2px}
+  .flow .cell .k{font-size:16px}
+}
+.sub-h{font-size:16px;font-weight:700;margin:14px 0 6px}
+
+/* 6 */
+.dec{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px}
+.dec .card:first-child{grid-column:1 / -1}
+.card{border:1px solid var(--line);border-radius:4px;padding:12px 16px;min-width:0}
+.card .what{font-size:16px;margin-top:4px}
+.kv{display:grid;grid-template-columns:7.5em 1fr;gap:6px 10px;font-size:16px;margin-top:8px}
+.kv dt{color:var(--sub)}
+.kv dd{margin:0}
+dl{margin:0}
+.own{display:flex;flex-wrap:wrap;gap:2px 20px;font-size:15px;margin:2px 0 4px}
+.trial{border:2px solid var(--text);border-radius:4px;padding:12px 16px;margin-top:10px}
+.trial-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.25fr);gap:10px 28px;align-items:start;margin-top:8px}
+.cust{display:grid;grid-template-columns:1fr 1fr;grid-template-rows:repeat(4,auto);grid-auto-flow:column;gap:0 24px;font-size:16px}
+.cust li{display:flex;justify-content:space-between;gap:8px;border-bottom:1px solid var(--line);padding:6px 0}
+.points li{font-size:16px;padding:3px 0 3px 1.4em;text-indent:-1.4em}
+.points li::before{content:"・";display:inline-block;width:1.4em;text-indent:0}
+.points small,.hyp small{font-size:13px;color:var(--sub);white-space:nowrap}
+.hyp{border:2px dashed var(--text);border-radius:4px;padding:10px 14px;margin-top:10px;font-size:16px}
+.hyp li{margin-top:8px}
+/*登録[*/#s6-deals:not(:empty){margin-top:12px}
+/*]登録*/.notes li{font-size:16px;padding:2px 0 2px 1em;text-indent:-1em}
+.notes li::before{content:"・"}
+
+/* 印刷：紙では送れないので、一覧と表を切らずに全部出す */
+@media print{
+  .lists .lst{max-height:none;overflow:visible}
+  .tw{overflow:visible}
+  table{font-size:13px}
+  th,td{padding:6px 5px}
+  .kpi th:first-child{position:static}
+  .basis{display:none}
+}
+/* 強制カラー（Windows のコントラスト テーマなど）では背景の色が消える。棒は文字の色で塗り、選んだ行は枠で示す */
+@media (forced-colors:active){
+  .bar.level,.bar.neg,.bar.pos,.rng .band{forced-color-adjust:none;background:CanvasText}
+  .trk{outline:1px solid GrayText}
+  .bli.on{border:4px solid Highlight}
+}
+@media (max-width:1200px){
+  .s1{grid-template-columns:1fr 1fr}
+  .s1 .side{grid-column:1 / -1}
+}
+@media (max-width:1000px){
+  .two,.dec,.trial-grid{grid-template-columns:minmax(0,1fr)}
+  .dec .card:first-child{grid-column:auto}
+  .s4>div:first-child{padding-right:0}
+  .pane{border-left:0;padding-left:0;border-top:1px solid var(--line);padding-top:12px}
+}
+@media (max-width:760px){
+  .wrap{padding:8px 12px 32px}
+  section{padding:12px 12px 14px}
+  .s1{grid-template-columns:minmax(0,1fr)}
+  .s1 .side{grid-column:auto}
+  .statusline{margin-left:0}
+  .statusline>:first-child{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}      /* 狭い画面では、見出しの言葉を読み上げだけに残す */
+  .big .num{font-size:58px}
+  .rng{margin-left:106px;margin-right:106px}
+  .rng .axis{left:-106px;right:-106px}
+  .rng .lab.numb{font-size:15px}
+  .wf-row{grid-template-columns:8.4em 1fr 5.6em;gap:8px}
+  .brow,.s4 .brow{grid-template-columns:8.6em 1fr;gap:6px;padding:5px 2px}
+  .bli{grid-template-columns:minmax(0,1fr) 5.8em}
+  .cust{grid-template-columns:minmax(0,1fr);grid-template-rows:none;grid-auto-flow:row}
+  .card{padding:12px}
+  .sum3{grid-template-columns:minmax(0,1fr);gap:8px}
+  .sum3 h3{display:inline-block}
+  .basis{top:auto;left:0;width:auto;max-height:76vh;border-left:0;border-top:3px solid var(--accent);padding:12px 14px 24px}
+}
+@media (max-width:820px){
+  /* 比べる表は、1行を1つのまとまりにして、横に動かさずに全部の列を見せる */
+  .stack thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+  .stack,.stack tbody,.stack caption{display:block}
+  .stack tr{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:4px 8px;border-bottom:1px solid var(--line);padding:10px 0}
+  .stack tr>th{grid-column:1/-1;border:0;padding:0;position:static}
+  .stack td .numb{padding-block:0;margin-block:0}
+  .stack tr>td{grid-column:span 2;border:0;padding:0;text-align:left;white-space:normal}
+  .stack.five tr>td:nth-of-type(n+4){grid-column:span 3}
+  .stack td::before{content:attr(data-l);display:block;font-size:13px;color:var(--sub);line-height:1.4}
+}
+/* 見通しの違いの表は列が多いので、狭い2列にせず、早めに上下に並べる */
+@media (max-width:1240px){
+  .two:not(.s4){grid-template-columns:minmax(0,1fr)}
+  .two:not(.s4)>.pane{border-left:0;padding-left:0;border-top:1px solid var(--line);padding-top:12px}
+}
+@media (max-width:385px){.side table.fxt th,.side table.fxt td{padding:4px 1px;white-space:normal}.fxw{font-size:12px}.fxw th,.fxw td{padding:7px 1px}.kv{grid-template-columns:minmax(0,1fr)}.kv dd{min-width:0}}
+@media (max-width:385px){.casebox .nb{white-space:normal}}
+@media (max-width:760px){.side table.fxt td:last-child{white-space:normal}.fxw{font-size:12px}.fxw th,.fxw td{padding:7px 1px}.fxw thead th{font-size:11px;letter-spacing:-.03em}}
+@media (max-width:385px){.side table.fxt th.firm[scope=row]{white-space:nowrap}}
+/* 3 リスクと機会 */
+.ro3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:8px}
+.ro-box{border:1px solid var(--line);border-top:4px solid var(--level);border-radius:4px;padding:8px 14px 10px;min-width:0}
+.ro-box.dn{border-top-color:var(--neg)}
+.ro-box.up{border-top-color:var(--pos)}
+.ro-box h3{font-size:15px;color:var(--sub)}
+.ro-box .key{font-size:26px;font-weight:700;line-height:1.35}
+.ro-box p:not(.key){font-size:15px}
+.ro-h{margin:16px 0 2px}
+.ro{table-layout:fixed}
+.ro th,.ro td{white-space:normal;text-align:left;vertical-align:top;padding:10px 8px}
+.ro th:nth-child(1){width:20%}.ro th:nth-child(2){width:13%}.ro th:nth-child(3){width:12%}.ro th:nth-child(4){width:25%}.ro th:nth-child(5){width:14%}
+.ro .sub{display:block;font-size:14px;font-weight:400;color:var(--sub);line-height:1.5}
+.ro-big{border-left:5px solid var(--neg);background:var(--soft);padding:8px 14px;margin-top:12px;font-size:16px}
+.ro-n{margin-top:10px}
+.ro-n li{font-size:14px;color:var(--sub)}
+@media (max-width:820px){
+  .ro thead th{width:auto}
+  .ro.stack tr>th{width:auto;padding:0}
+  .ro.stack tr>td{grid-column:1/-1;padding:0}
+  .ro.stack tr>td:nth-of-type(-n+2){grid-column:span 3}
+}
+@media (max-width:760px){.ro3{grid-template-columns:minmax(0,1fr);gap:8px}}
+@media (min-width:1241px){.tight.five th,.tight.five td{padding-left:2px;padding-right:2px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header class="top">
+  <h1>経営の1画面</h1>
+  <div class="meta" id="hd-meta"></div>
+  <div class="statusline" id="hd-status"></div>
+  <div class="lists" id="hd-lists"></div>
+</header>
+<div id="live" class="sr" role="status"></div>
+<main>
+<!--登録[--><div id="deals-band"></div>
+<!--]登録--><section aria-labelledby="h0x" id="sec-sum" hidden>
+  <div class="sec-head"><h2 id="h0x">はじめに見る3つ（基本ケース）</h2><span id="tag0"></span></div>
+  <div id="s0"></div>
+</section>
+<section aria-labelledby="h1x">
+  <div class="sec-head"><h2 id="h1x">1　ランニングアウトルック（着地見込み。年間の営業利益、機械の試算）</h2><span id="tag1"></span></div>
+  <div class="s1">
+    <div>
+      <div class="toggle" id="toggle" role="group" aria-label="ケースの切り替え"></div>
+      <div id="s1-main"></div>
+    </div>
+    <div id="s1-fig"></div>
+    <div class="side" id="s1-side"></div>
+  </div>
+</section>
+<section aria-labelledby="h2x">
+  <div class="sec-head"><h2 id="h2x">2　予算までの橋</h2><span id="tag2"></span></div>
+  <div id="s2"></div>
+</section>
+<section aria-labelledby="hrx" id="sec-ro">
+  <div class="sec-head"><h2 id="hrx">3　リスクと機会</h2><span id="tagr"></span></div>
+  <div id="s-ro"></div>
+</section>
+<section aria-labelledby="hpx" id="sec-points">
+  <div class="sec-head"><h2 id="hpx">今月の要点</h2></div>
+  <div id="s-points"></div>
+</section>
+<section aria-labelledby="h3x">
+  <div class="sec-head"><h2 id="h3x">4　指標5つ</h2><span id="tag3"></span></div>
+  <div id="s3"></div>
+</section>
+<section aria-labelledby="h4x">
+  <div class="sec-head"><h2 id="h4x" tabindex="-1">5　差の理由</h2></div>
+  <div id="s4"></div>
+</section>
+<section aria-labelledby="h5x">
+  <div class="sec-head"><h2 id="h5x">6　なぜ公式フォーキャストと違うか（基本ケース）</h2></div>
+  <div id="s5"></div>
+</section>
+<section aria-labelledby="h6x">
+  <div class="sec-head"><h2 id="h6x" tabindex="-1">7　今月決めること</h2></div>
+  <div id="s6"></div>
+<!--登録[-->  <div id="s6-deals"></div>
+<!--]登録--></section>
+<section aria-labelledby="h7x">
+  <div class="sec-head"><h2 id="h7x">8　注記</h2></div>
+  <div id="s7"></div>
+</section>
+</main>
+</div>
+<aside class="basis" id="basis" role="dialog" aria-labelledby="basis-h" hidden></aside>
+<!--登録[--><script>/*__DEALS_JS__*/</script>
+<script>/*__DEALS_UI__*/</script>
+<!--]登録--><script>
+(function () {
+  'use strict';
+  var DATA = /*__DATA__*/null;
+  var doc = document;
+  var PLUS = '\uFF0B', MINUS = '\u2212';
+  var NA = 'データなし', HOLD_TXT = '算定保留', PROV_TXT = '仮', UNSUB_TXT = '内訳が未提出';
+  var ROUND_NOTE = '表示は四捨五入のため、合計が合わないことがあります';
+  var CASES = ['基本', '上振れ', '下振れ'];
+  var BASE = '基本';
+
+  /* ---- 小道具 ---- */
+  function byId(id) { return doc.getElementById(id); }
+  /* 章の見出しに、答えを足す。parts がなければ、題だけにする */
+  function heading(id, title, parts) { var e = clear(byId(id)); e.appendChild(doc.createTextNode(title + (parts ? '：' : ''))); (parts || []).forEach(function (x) { e.appendChild(typeof x === 'string' ? doc.createTextNode(x) : x); }); }
+  function num(v) { return (typeof v === 'number' && isFinite(v)) ? v : null; }
+  function obj(v) { return (v && typeof v === 'object' && !Array.isArray(v)) ? v : {}; }
+  function arr(v) { return Array.isArray(v) ? v : []; }
+  function str(v) { return (v === null || v === undefined) ? '' : String(v); }
+  function has(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
+  function get(o) {
+    for (var i = 1; i < arguments.length; i++) {
+      if (o === null || o === undefined || typeof o !== 'object') return undefined;
+      o = has(o, arguments[i]) ? o[arguments[i]] : undefined;
+    }
+    return o;
+  }
+  function sub(a, b) { a = num(a); b = num(b); return (a === null || b === null) ? null : a - b; }
+  function clear(n) { while (n.firstChild) n.removeChild(n.firstChild); return n; }
+  /* 文字は必ず textContent か TextNode で入れる */
+  /* 文字を入れる。会社名は、行の途中で割れないように包む（読み上げる文字は変わらない） */
+  function put(e, t) {
+    t = str(t);
+    if (t.length < 5 || !/日本|米国|中国|メキシコ/.test(t) || /^(OPTION|TITLE|TEXTAREA)$/.test(e.tagName)) { e.appendChild(doc.createTextNode(t)); return; }
+    t.split(/(日本|米国|中国|メキシコ)/).forEach(function (x, i) {
+      if (!x) return;
+      if (i % 2 === 0) { e.appendChild(doc.createTextNode(x)); return; }
+      var f = doc.createElement('b'); f.className = 'fw'; f.textContent = x; e.appendChild(f);
+    });
+  }
+  function h(tag, attrs, kids) {
+    var e = doc.createElement(tag), k;
+    if (attrs) for (k in attrs) if (has(attrs, k)) {
+      if (attrs[k] === null || attrs[k] === undefined || attrs[k] === false) continue;
+      if (k === 'class') e.className = attrs[k];
+      else if (k === 'text') put(e, attrs[k]);
+      else e.setAttribute(k, str(attrs[k]));
+    }
+    if (kids !== undefined && kids !== null) {
+      if (!Array.isArray(kids)) kids = [kids];
+      for (var i = 0; i < kids.length; i++) {
+        var c = kids[i];
+        if (c === null || c === undefined || c === false) continue;
+        if (typeof c === 'object' && c.nodeType) e.appendChild(c); else put(e, c);
+      }
+    }
+    return e;
+  }
+
+  /* 10進の文字のまま丸める（0.5は絶対値の大きい方へ）。|x| ÷ 10^shift を小数 digits 桁に */
+  function decRound(x, shift, digits) {
+    /* 掛け算などで残る小数のごみ（146.955 が 146.95499999999998 になる）を、有効桁12桁で落としてから丸める。ちょうど半分は、絶対値で切り上げる */
+    var a = Number(Math.abs(x).toPrecision(12)), s = String(a);
+    if (/e/i.test(s)) {
+      var y = a / Math.pow(10, shift);
+      return (y < 1e-6) ? (0).toFixed(digits) : y.toFixed(digits);
+    }
+    var p = s.split('.'), ip = p[0], fp = p[1] || '';
+    while (ip.length <= shift) ip = '0' + ip;
+    fp = ip.slice(ip.length - shift) + fp;
+    ip = ip.slice(0, ip.length - shift);
+    while (fp.length <= digits) fp += '0';
+    var d = (ip + fp.slice(0, digits)).split('');
+    if (fp.charCodeAt(digits) >= 53) {
+      var i = d.length - 1;
+      while (i >= 0) {
+        if (d[i] === '9') { d[i] = '0'; i--; } else { d[i] = String(+d[i] + 1); break; }
+      }
+      if (i < 0) d.unshift('1');
+    }
+    var whole = d.slice(0, d.length - digits).join('').replace(/^0+(?=\d)/, '');
+    return digits > 0 ? whole + '.' + d.slice(d.length - digits).join('') : whole;
+  }
+  function isZeroStr(s) { return /^[0.]+$/.test(s); }
+  function fmt(v, shift, digits, signed) {
+    v = num(v);
+    if (v === null) return null;
+    var s = decRound(v, shift, digits);
+    if (isZeroStr(s)) return s;
+    return (v < 0 ? MINUS : (signed ? PLUS : '')) + s;
+  }
+  function signClass(v, shift, digits) {
+    v = num(v);
+    if (v === null || isZeroStr(decRound(v, shift, digits))) return '';
+    return v < 0 ? ' neg' : ' pos';
+  }
+
+  /* ---- payload ---- */
+  var D = obj(DATA);
+  var META = obj(D.meta), ST = obj(D.status), AFF = obj(ST.affects);
+  var ENT = obj(META.entities);
+  var SHIFT = (META.unit === '億円') ? 0 : 2;          /* 百万円 → 億円 */
+  var state = str(ST.state);
+  var IS_HOLD = state !== 'ok' && state !== 'provisional';
+  var IS_PROV = state === 'provisional';
+  var AFF_F = arr(AFF.factors).map(str);
+  var PROV_LANDING = IS_PROV && AFF.landing === true;
+  var PROV_OFFICIAL = IS_PROV && AFF.official === true;
+  var UNCONFIRMED = IS_PROV && AFF_F.indexOf('other') >= 0 && !PROV_LANDING;
+  var FACTORS = arr(D.factors).filter(function (f) { return f && typeof f === 'object'; });
+  var sel = BASE;
+  var drill = { factor: null, company: null, customer: null };
+
+  /* 億円の小数1桁。0でないのに0.0になる額は、百万円か万円で書く（そのときだけ単位まで付ける） */
+  function oku(v, signed) {
+    v = num(v);
+    var s = fmt(v, SHIFT, 1, signed), m = v === null ? 0 : v * (SHIFT ? 1 : 100), a = Math.abs(m), mark = m < 0 ? MINUS : (signed ? PLUS : '');
+    if (s === null || !isZeroStr(s) || a < 1e-6) return s;
+    if (a >= 0.05) return mark + decRound(a, 0, 1) + '百万円';
+    return mark + (a >= 0.005 ? decRound(a * 100, 0, 0) + '万円' : '1万円未満');
+  }
+  /* 並べて比べる数字の桁。0でない額が0に見えない、いちばん少ない小数の桁（least〜most）。単位は億円にそろえる */
+  function digitsOf(list, least, most) {
+    var d = least || 1;
+    list.forEach(function (v) { v = num(v); if (v === null || Math.abs(v) * (SHIFT ? 1 : 100) < 1e-6) return; while (d < (most || 3) && isZeroStr(decRound(v, SHIFT, d))) d++; });
+    return d;
+  }
+  function okuD(v, signed, d) {
+    var s = fmt(v, SHIFT, d, signed);
+    return s !== null && isZeroStr(s) && Math.abs(v) * (SHIFT ? 1 : 100) >= 1e-6 ? 'ほぼ0' : s;
+  }
+  function okuU(v, signed) { var s = oku(v, signed); return s === null ? null : (/円|未満$/.test(s) ? s : s + '億円'); }
+  /* 金額の色。丸めて0になる額でも、0でなければ向きの色を付ける */
+  function amountClass(v) { v = num(v); return v === null || Math.abs(v) * (SHIFT ? 1 : 100) < 1e-6 ? '' : (v < 0 ? ' neg' : ' pos'); }
+  /* ---- 数字の根拠。押すと、計算式・使った値・期間・出典を画面の中に出す ---- */
+  var BASIS = obj(D.basis), DEALS = obj(get(D, 'breakdown', 'deals')), trail = [], opener = null;
+  var exact = false;                                   /* 根拠の欄で、丸める前の額を出しているか */
+  function pathBasis(b) {                              /* breakdown.要因.会社.記号 → その行の根拠 */
+    var m = /^breakdown\.(\w+)\.(\w+)\.([^.]+)$/.exec(b), r = m && rowsOf(m[1], m[2]).filter(function (x) { return str(x[1]) === m[3]; })[0];
+    return r ? rowBasis(m[1], m[2], m[3], null, r[3]) : null;
+  }
+  function basisOf(b) { return typeof b === 'string' ? (has(BASIS, b) ? BASIS[b] : pathBasis(b)) : (b && typeof b === 'object' ? b : null); }
+  /* レート・倍率・率など、金額でない数。有効桁 n 桁まで出し、終わりの0は least 桁まで残して落とす。0でない値が0に見えない */
+  function sigText(v, n, least, signed) {
+    if (!v) return fmt(v, 0, least, signed);
+    var d = Math.min(12, Math.max(least, n - 1 - Math.floor(Math.log(Math.abs(v)) / Math.LN10))), t = fmt(v, 0, d, signed);
+    while (d > least && t.charAt(t.length - 1) === '0') { t = t.slice(0, -1); d--; }
+    return t.charAt(t.length - 1) === '.' ? t.slice(0, -1) : t;
+  }
+  function unitText(v, unit, signed, d) {
+    var s;
+    if (num(v) === null) return NA;
+    if (exact) return (v < 0 ? MINUS : (signed ? PLUS : '')) + (function (x) { var t = +decRound(x, 0, 6); return t || !x ? String(t) : sigText(x, 3, 0, false); })(Math.abs(unit === '割合' ? v * 100 : v)) + (unit === '割合' ? '%' : unit);
+    if (unit === '倍') return sigText(v, 6, 2, false) + '倍';
+    if (unit === '百万円') {
+      if (d && !exact) { s = okuD(v, signed, d); return s === 'ほぼ0' || v && isZeroStr(s) ? 'ほぼ0円' : s + '億円'; }
+      s = fmt(v, SHIFT, 2, signed);
+      if (isZeroStr(s) && Math.abs(v) >= 1e-6) { s = fmt(v, 0, 2, signed); return isZeroStr(s) ? (v < 0 ? MINUS : (signed ? PLUS : '')) + '1万円未満' : s + '百万円'; }
+      return s + '億円';
+    }
+    if (unit === '割合') return sigText(v * 100, 6, 1, signed) + '%';
+    if (unit === 'か月') return v + 'か月';
+    if (unit === '個' || unit === '円' && Math.abs(v) >= 1000) return sigText(v, 6, 0, signed) + unit;
+    return sigText(v, 6, 2, signed) + unit;
+  }
+  /* 押せる数字。根拠がなければ、ただの文字にする */
+  function numb(text, basis, cls) {
+    if (!basisOf(basis)) return h('span', { 'class': 'n' + (cls ? ' ' + cls : ''), text: text });
+    var b = h('button', { type: 'button', 'class': 'numb' + (cls ? ' ' + cls : ''), 'aria-label': text + '　計算の根拠を見る', text: text });
+    b.addEventListener('click', function (ev) { ev.stopPropagation(); if (!byId('basis').contains(b)) { opener = b; trail = []; } openBasis(basis); });
+    return b;
+  }
+  /* 使った値から計算し直して、上の数字と同じか（0.01以内） */
+  function proven(b) {
+    var v = b.inputs.map(function (x) { return x.value; }), t = 0;
+    if (b.kind === 'sum') b.inputs.forEach(function (x) { if (x.sign !== null) t += x.sign * x.value; });
+    else if (b.kind === 'product') t = v.reduce(function (p, x) { return p * x; }, 1);
+    else if (b.kind === 'ratio') t = v[0] / v[1] * 100;
+    else if (b.kind === 'days') t = v[0] / v[1] * 365 * v[2] / 12;
+    else if (b.kind === 'mean') t = v.reduce(function (p, x) { return p + x; }, 0) / v.length / 100;
+    return Math.abs(t - b.value) <= 0.0101;
+  }
+  function closeBasis() {
+    byId('basis').hidden = true; trail = []; exact = false;
+    if (opener && doc.body.contains(opener)) opener.focus();
+    opener = null;
+  }
+  function openBasis(basis) { trail.push(basisOf(basis)); drawBasis(); }
+  /* 根拠の見出しの値。率・日数・レートは、画面と同じ桁 */
+  function bigText(b) { return exact || b.unit === '百万円' ? unitText(b.value, b.unit, b.signed) : b.unit === '円' ? sigText(b.value, 6, 2, b.signed) + '円' : fmt(b.value, 0, 2, b.signed) + str(b.unit); }
+  function drawBasis() {
+    var box = clear(byId('basis')), b = trail[trail.length - 1], bar = h('div', { 'class': 'bar2' });
+    if (trail.length > 1) { var bk = h('button', { type: 'button', text: '一つ戻る' }); bk.addEventListener('click', function () { trail.pop(); drawBasis(); }); bar.appendChild(bk); }
+    var ex = h('button', { type: 'button', 'aria-pressed': exact ? 'true' : 'false', text: exact ? '億円に戻す' : '丸める前の額を見る' });
+    ex.addEventListener('click', function () { exact = !exact; drawBasis(); });
+    if (!b.table) bar.appendChild(ex);
+    var cl = h('button', { type: 'button', text: '閉じる' }); cl.addEventListener('click', closeBasis); bar.appendChild(cl);
+    var head = h('h2', { id: 'basis-h', tabindex: '-1', text: str(b.name) }), dl = h('dl');
+    box.appendChild(bar);
+    if (b.card) box.appendChild(h('p', { 'class': 'small', text: b.card }));
+    box.appendChild(head);
+    if (num(b.value) !== null) box.appendChild(h('p', { 'class': 'bigv', text: bigText(b) }));
+    if (b.table) { box.appendChild(h('div', { 'class': 'tw', style: 'margin-top:8px' }, b.table())); box.appendChild(h('p', { 'class': 'small', text: '単位は億円。下線の付いた数字を押すと、計算の根拠が出る。' })); }
+    /* 掛け算・割り算・平均に使う金額は、有効桁5桁まで。表示の値から計算し直しても合うように */
+    function fine(v) { v = Math.abs(v) / (SHIFT ? 100 : 1); return v ? Math.min(10, Math.max(2, 4 - Math.floor(Math.log(v) / Math.LN10))) : 2; }
+    function add(t, v) { if (v) { dl.appendChild(h('dt', { text: t })); dl.appendChild(h('dd', null, v)); } }
+    add('計算式', b.formula || expr(b.kind, b.inputs)); add('数字の意味', b.how);
+    var bd = digitsOf(arr(b.inputs).filter(function (x) { return x.unit === '百万円'; }).map(function (x) { return x.value; }), 2, 4);
+    if (arr(b.inputs).length) add('使った値', b.inputs.map(function (x) {
+      return h('div', { 'class': 'use' }, [h('span', { text: x.sign === 1 ? PLUS : (x.sign === -1 ? MINUS : '') }), h('span', { text: x.name }), numb(unitText(x.value, x.unit, false, b.kind === 'sum' || b.kind === 'text' || !b.kind ? bd : fine(x.value)), x.ref, '')]);
+    }).concat(b.kind && b.kind !== 'text' ? h('p', { 'class': proven(b) ? 'small' : 'b bad', text: (proven(b) ? '丸める前の値で検算済み。表示の額を足すと、端数の差が出ることがある。' : '注意：使った値から計算し直すと、上の数字と合わない。') + (b.kind === 'sum' ? '左の＋−は、足すか引くか。' : '') }) : []));
+    add('期間', b.period); add('出典', b.source); add('注', typeof b.note === 'function' ? b.note() : b.note);
+    box.appendChild(dl);
+    box.appendChild(note(exact ? '丸める前の値（小数6桁まで。単位は、それぞれの数字に書いたとおり）。架空データ。' : '金額は億円。足し算の額は、いちばん小さい額が見える桁にそろえた。架空データ。'));
+    box.hidden = false; box.scrollTop = 0; head.focus();
+  }
+  doc.addEventListener('keydown', function (e) { if (e.key === 'Escape' && !byId('basis').hidden) closeBasis(); });
+  /* 2つの数字の差の根拠。a と b は根拠の場所 */
+  function diffBasis(name, a, b, an, bn) {
+    var x = basisOf(a), y = basisOf(b);
+    if (!x || !y) return null;
+    var u = x.unit === '%' ? 'ポイント' : x.unit;
+    return { name: name, value: x.value - y.value, unit: u, signed: true, kind: 'sum', inputs: [{ name: an, value: x.value, unit: x.unit, sign: 1, ref: a }, { name: bn, value: y.value, unit: y.unit, sign: -1, ref: b }], period: x.period === y.period ? x.period : an + '：' + x.period + '／' + bn + '：' + y.period, source: x.source === y.source ? x.source : x.source + '。' + y.source };
+  }
+  /* 使った値の名前と記号だけから作る計算式。payload.py の expression と同じ決まり */
+  function expr(kind, inputs) {
+    var n = inputs.map(function (x) { return /[＋−×÷]/.test(x.name) ? '〔' + x.name + '〕' : x.name; });
+    if (kind !== 'sum') return kind === 'product' ? n.join(' × ') : '';
+    if (n.length > 11 && inputs.every(function (x) { return x.sign === 1; })) return '下の' + n.length + '個の値の合計';
+    return n.map(function (t, i) { var m = inputs[i].sign === -1; return i ? (m ? ' − ' : ' ＋ ') + t : (m ? '−' : '') + t; }).join('');
+  }
+  function drv(a, b) { return num(get(D, 'derived', a, b)); }
+  function landKey(c) { return 'landing.common.' + c + '.landing'; }
+  function facKey(key) { for (var i = 0; i < FACTORS.length; i++) if (str(FACTORS[i].key) === key) return 'factors[' + i + ']'; return ''; }
+  /* 金額の入れ物。signed＝差や効果、basis＝根拠の場所 */
+  function money(v, signed, cls, basis, d) {
+    var s = d ? okuD(v, signed, d) : okuU(v, signed);
+    if (d && s !== null && s !== 'ほぼ0') s += '億円';
+    if (s !== null && basisOf(basis)) return numb(s, basis, (cls || '') + (signed || (num(v) !== null && num(v) < 0) ? amountClass(v) : ''));
+    return h('span', { 'class': 'n' + (cls ? ' ' + cls : '') + (signed ? amountClass(v) : (num(v) !== null && num(v) < 0 ? amountClass(v) : '')), text: s === null ? NA : s });
+  }
+  /* 会社の現地の月。中国・メキシコは決算が3か月早い */
+  function closedN() { var n = num(META.closed_months); return n === null ? 0 : n; }
+  function localNote() { return closedN() ? '中国・メキシコは決算が3か月早く、ここの数字は現地の1〜' + closedN() + '月の分。日本・米国は4月から' + ((closedN() + 2) % 12 + 1) + '月の分。' : ''; }
+  function officialShort() { var n = closedN(); return n && n % 3 === 0 ? '公式第' + (n / 3) + '四半期版' : '公式フォーキャスト'; }
+  function halfName(rest) { return closedN() === 6 ? (rest ? '下期' : '上期') : (rest ? '残りの月' : '締めた月'); }
+  function firmPeriod(e) { return obj(get(D, 'periods', 'by', e)); }
+  function shortNode(c) {
+    var x = num(get(D, 'bridge', 'budget', c, 'short')), k = 'bridge.budget.' + c + '.short';
+    if (x === null) return [];
+    return x >= 0 ? [money(x, false, '', k), '不足'] : [money(-x, false, '', k), '上回る'];
+  }
+  function officialName() { var n = closedN(); return '公式フォーキャスト' + (n && n % 3 === 0 ? '（第' + (n / 3) + '四半期の版）' : ''); }
+  function nb(t) { return h('span', { 'class': 'nb', text: t }); }
+  function tag() { return h('span', { 'class': 'tag', text: PROV_TXT }); }
+  function setTag(id, on) { var e = clear(byId(id)); if (on) e.appendChild(tag()); }
+  function say(t) { var e = byId('live'); if (e) e.textContent = t; }
+  function shortText(c) {
+    var x = num(get(D, 'bridge', 'budget', c, 'short'));
+    if (x === null) return '';
+    return x >= 0 ? '予算に' + okuU(x, false) + '不足' : '予算を' + okuU(-x, false) + '上回る';
+  }
+  function pct(v) { v = num(v); return v === null ? '' : decRound(v * 100, 0, 1).replace(/\.0$/, '') + '%'; }
+  /* ケースの前提を言葉にする */
+  function premise(c, key) {
+    var a = obj(get(D, 'assumptions', c)), v = num(a[key]);
+    if (v === null) return '';
+    if (key === 'carry') return '差の続く割合' + pct(v);
+    if (key === 'volume') return '数量' + (v < 0 ? MINUS : PLUS) + pct(v);
+    if (key === 'material') return '材料が' + pct(v) + (v < 0 ? '安い' : '高い');
+    return pct(v) + (v < 0 ? 'の円高' : 'の円安');
+  }
+  function holdBox() { return h('p', { 'class': 'holdbox', text: HOLD_TXT }); }
+  /* 内訳の合計が親の金額と同じか。1円以上ずれるときは、端数の差を円で書く（金額は百万円） */
+  function sameSum(v, rows) {
+    var d = Math.abs(rows.reduce(function (s, r) { return s + (num(r[3]) || 0); }, 0) - v), yen = +decRound(d * 1e6, 0, 0);
+    if (num(v) === null) return '';
+    if (yen < 1) return '（下の行の合計と同じ）';
+    return '（下の行の合計と' + (d <= 0.01 ? 'ほぼ一致。端数の差' : '合っていない。差') + (SHIFT ? String(yen).replace(/\B(?=(\d{3})+$)/g, ',') + '円' : '') + '）';
+  }
+  function note(t) { return h('p', { 'class': 'note', text: t }); }
+  function entName(code) {
+    code = str(code);
+    if (code === 'ADJ') return '連結調整';
+    return has(ENT, code) ? str(ENT[code]) : code;
+  }
+  function factorByKey(key) {
+    for (var i = 0; i < FACTORS.length; i++) if (str(FACTORS[i].key) === key) return FACTORS[i];
+    return null;
+  }
+  var FACTOR_LABEL = { price: '売価・値引', volume: '数量・ミックス', fx: '為替', material: '材料の購入価格', plant: '工場の費用', sga: '販管費・物流費', other: '連結調整ほか' };
+  function factorLabel(f) {
+    var key = str(f.key);
+    if (key === 'other' && UNCONFIRMED) return '内訳未確認の差';
+    if (typeof f.label === 'string' && f.label) return f.label;
+    return has(FACTOR_LABEL, key) ? FACTOR_LABEL[key] : key;
+  }
+  function factorProv(f) { return IS_PROV && AFF_F.indexOf(str(f.key)) >= 0; }
+  function factorUnsub(f) {
+    return IS_PROV && str(f.key) !== 'other' && (num(f.total) === null || (UNCONFIRMED && AFF_F.indexOf(str(f.key)) >= 0));
+  }
+  var ACCOUNT = {
+    REV_EXT: '外部売上', REV_IC: 'グループ内売上', REV_DED: '値引・リベート', C_STD: '標準原価', C_VAR: '原価差異', C_MFG: '工場の費用',
+    S_PERS: '販管費（人件費）', S_DEP: '販管費（償却費）', S_FRT: '運賃', S_WAR: '保証費', S_OTH: '販管費（その他）',
+    D_PPV: '材料の購入価格差異', D_VAROTH: '原価差異（材料の購入価格を除く）', D_MPERS: '工場の人件費', D_MDEP: '工場の償却費', D_MEXP: '工場の経費', D_MALLOC: '工場への配賦', D_MFLOW: '固定費の回収の差'
+  };
+  function itemText(v) {
+    if (v === null || v === undefined) return '';
+    if (Array.isArray(v)) return v.map(itemText).join(' / ');
+    if (typeof v === 'object' && has(v, 'entity') && has(v, 'version')) {
+      var ver = str(v.version), vn = ver === 'ACT' ? '実績' : (ver === 'PLN' ? '予算' : (/^FCQ\d$/.test(ver) ? '公式フォーキャスト（第' + ver.slice(3) + '四半期版）' : ver));
+      var hd = (str(v.entity) === 'CONS' ? '連結' : entName(v.entity)) + '・第' + str(v.period) + '期・' + vn;
+      if (has(v, 'account')) return hd + '・' + (has(ACCOUNT, str(v.account)) ? ACCOUNT[str(v.account)] : str(v.account));
+      if (has(v, 'diff')) return hd + '：勘定の合計と営業利益が ' + unitText(v.diff, '百万円', true) + ' 合わない';
+      return hd;
+    }
+    if (typeof v === 'object') return Object.keys(v).map(function (k) { return k + '：' + itemText(v[k]); }).join('、');
+    var s = str(v);
+    if (typeof v === 'string') {
+      if (has(ENT, s)) return s + ' ' + str(ENT[s]);
+      if (has(ACCOUNT, s)) return s + ' ' + ACCOUNT[s];
+    }
+    return s;
+  }
+  function listBlock(title, items) {
+    items = arr(items);
+    if (!items.length) return null;
+    var ul = h('ul', { 'class': 'lst', tabindex: items.length > 12 ? '0' : null, 'aria-label': title });
+    ul.appendChild(h('li', { 'class': 'b', text: title + '（' + items.length + '件）', style: 'border:0;padding:0;font-size:16px' }));
+    items.forEach(function (it) { ul.appendChild(h('li', { text: itemText(it) })); });
+    return ul;
+  }
+  function closeMonthLabel() {
+    var m = /(\d{1,2})月締め/.exec(str(META.close_label));
+    if (m) return m[1] + '月締め';
+    var p = num(META.closed_months);
+    if (p !== null && p >= 1 && p <= 12 && Math.floor(p) === p) return (((p + 2) % 12) + 1) + '月締め';
+    return '';
+  }
+
+  /* ---- 0 見出し ---- */
+  function renderHeader() {
+    var m = clear(byId('hd-meta'));
+    if (str(META.group)) m.appendChild(h('span', { 'class': 'b', text: META.group }));
+    if (str(META.close_label)) m.appendChild(h('span', { text: META.close_label }));
+    m.appendChild(h('span', { text: '単位：億円' }));
+    m.appendChild(h('span', { 'class': 'badge', text: '架空データ' }));
+    var s = clear(byId('hd-status'));
+    s.appendChild(h('span', { text: 'データの状態' }));
+    if (str(META.trial)) s.appendChild(h('span', { 'class': 'badge state', text: META.trial }));
+    var label = state === 'ok' ? 'データ確認済み' : (IS_PROV ? PROV_TXT : HOLD_TXT);
+    s.appendChild(h('span', { 'class': 'badge state', text: label }));
+    var open = arr(META.unchecked).length;               /* 「データ確認済み」は、元の仕訳との照合とは別。未照合の数を横に出し、注記へ移る */
+    if (!IS_HOLD && open) {
+      var go = h('button', { type: 'button', 'class': 'jump', text: '元の仕訳と未照合の項目が' + open + 'つ' });
+      go.addEventListener('click', function () { var t = byId('unchecked'); if (t) { t.scrollIntoView({ block: 'center' }); t.focus({ preventScroll: true }); } });
+      s.appendChild(go);
+    }
+    var pl = str(get(D, 'points', 'label'));
+    if (!IS_HOLD && pl) s.appendChild(h('span', { 'class': 'small', text: '要点の文：' + (pl.indexOf('AIが選び') === 0 ? '必ず出す3行と、AIが選んだ行。承認済み' : pl) }));
+    if (IS_HOLD && state !== 'hold') s.appendChild(h('span', { 'class': 'small', text: '状態を読めないため、金額を出していません' }));
+    var l = clear(byId('hd-lists'));
+    [['欠けた勘定', ST.missing], ['内訳が未提出の項目', ST.detail_missing], ['合わない項目', ST.mismatch], ['お知らせ', ST.notice]].forEach(function (x) {
+      var b = listBlock(x[0], x[1]);
+      if (b) l.appendChild(b);
+    });
+  }
+
+  /* ---- 橋（横棒の滝） ---- */
+  /* steps: {label, value, kind: level|delta|short, tagged} */
+  function waterfall(steps, floor) {
+    var wd = digitsOf(steps.map(function (s) { return s.value; }));
+    floor = floor || 0;
+    var cur = 0, lo = 0, hi = 0, segs = [];
+    steps.forEach(function (s) {
+      var v = num(s.value), a = null, b = null;
+      if (v !== null) {
+        if (s.kind === 'level') { a = 0; b = v; cur = v; }
+        else if (s.kind === 'short') { a = cur; b = cur + (s.back ? -v : v); }
+        else { a = cur; b = cur + v; cur = b; }
+        lo = Math.min(lo, a, b); hi = Math.max(hi, a, b);
+      }
+      segs.push([a, b]);
+    });
+    if (floor) lo = floor;
+    var span = hi - lo, box = h('div', { 'class': 'wf' });
+    steps.forEach(function (s, i) {
+      var v = num(s.value), a = segs[i][0], b = segs[i][1];
+      var signed = s.kind === 'delta';
+      var trk = h('div', { 'class': 'trk', 'aria-hidden': 'true' });
+      if (v !== null && span > 0) {
+        var kind = s.kind === 'level' ? 'level' : (s.kind === 'short' ? 'short' : (v < 0 ? 'neg' : 'pos'));
+        trk.appendChild(h('div', { 'class': 'bar ' + kind + (s.trial ? ' trial-bar' : ''), style: (kind === 'neg' ? 'right:' + ((hi - Math.max(a, b)) / span * 100).toFixed(3) : 'left:' + ((Math.max(lo, Math.min(a, b)) - lo) / span * 100).toFixed(3)) + '%;width:' + ((Math.max(a, b) - Math.max(lo, Math.min(a, b))) / span * 100).toFixed(3) + '%' }));
+      }
+      var lb = h('div', { 'class': 'lb' }, [s.label, s.tagged ? tag() : null, s.sub ? h('span', { 'class': 'sub', text: s.sub }) : null]);
+      var vl = h('div', { 'class': 'vl' }, [money(v, signed, '', s.basis, wd), s.words ? h('span', { 'class': 'small', text: s.words, style: 'display:block;font-weight:400' }) : null]);
+      box.appendChild(h('div', { 'class': 'wf-row' + (s.kind === 'level' ? ' lv' : '') }, [lb, trk, vl]));
+    });
+    return box;
+  }
+
+  /* ---- 1 着地 ---- */
+  function buildToggle() {
+    var t = clear(byId('toggle'));
+    CASES.forEach(function (c) {
+      var b = h('button', { type: 'button', 'aria-pressed': c === sel ? 'true' : 'false', text: c });
+      b.addEventListener('click', function () {
+        sel = c;
+        var bs = t.querySelectorAll('button');
+        for (var i = 0; i < bs.length; i++) bs[i].setAttribute('aria-pressed', bs[i] === b ? 'true' : 'false');
+        renderCase();
+        /* 変わる数字が画面の外にあれば、ボタンごと見える所まで動かす */
+        var seen = doc.querySelector('#s1-main .short') || byId('s1-main'), q = seen.getBoundingClientRect();
+        if (q.bottom > window.innerHeight || q.top < 0) byId('toggle').scrollIntoView({ block: 'start' });
+        say(sel + 'ケース、' + (IS_HOLD ? HOLD_TXT : '着地' + str(okuU(landingOf(sel), false)) + '、' + shortText(sel)));
+      });
+      t.appendChild(b);
+    });
+  }
+  function landingOf(c) { return num(get(D, 'landing', 'common', c, 'landing')); }
+  function budgetValue() {
+    var v = num(get(D, 'bridge', 'budget', sel, 'budget'));
+    for (var i = 0; v === null && i < CASES.length; i++) v = num(get(D, 'bridge', 'budget', CASES[i], 'budget'));
+    if (v === null) v = num(get(D, 'bridge', 'official', 'budget'));
+    return v;
+  }
+  /* ケースの為替：合計と、レートを動かした分・ほかの前提が変わる分 */
+  function fxCase(lc) {
+    var m = num(get(D, 'assumptions', sel, 'usd')), k = 'landing.common.' + sel + '.';
+    var one = function (a, v, q) { return h('span', { 'class': 'nb' }, [a, money(v, true, '', k + q)]); };
+    return [one('為替の影響の合計 ', lc.fx, 'fx'), '（ドル・元・ペソの', one((m > 0 ? '円安' : '円高') + pct(Math.abs(m)) + 'で ', lc.fx_shift, 'fx_shift'), '、', one('ほかの前提が変わる分で ', lc.fx_mix, 'fx_mix'), '）'];
+  }
+  function renderS1() {
+    var main = clear(byId('s1-main')), fig = clear(byId('s1-fig')), side = clear(byId('s1-side'));
+    setTag('tag1', PROV_LANDING);
+    main.appendChild(h('p', { 'class': 'caselab' }, ['表示中：', h('span', { 'class': 'b', text: sel + 'ケース' }), '　年間の営業利益']));
+    if (IS_HOLD) {
+      main.appendChild(h('p', { 'class': 'holdbig', text: HOLD_TXT }));
+      fig.appendChild(h('p', { text: (arr(ST.missing).length ? '欠けた勘定があるため、' : '') + (arr(ST.rates).length ? '足りない・合わない為替レートがあるため、' : '') + '着地の金額を出していません。' }));
+      var lb = listBlock('欠けた勘定', ST.missing);
+      if (lb) fig.appendChild(h('div', { 'class': 'lists' }, lb));
+      return;
+    }
+    var v = landingOf(sel);
+    var s = oku(v, false);
+    main.appendChild(h('p', { 'class': 'big' + ((v !== null && v < 0) ? amountClass(v) : '') }, s === null ? h('span', { 'class': 'num', style: 'font-size:42px', text: NA }) : [numb(s, landKey(sel), 'num'), h('span', { 'class': 'unit', text: /円|未満$/.test(s) ? '' : '億円' })]));
+    var bud = budgetValue(), box1 = h('div', { 'class': 'casebox' });
+    if (bud !== null && shortText(sel)) main.appendChild(h('p', { 'class': 'short' }, ['予算', money(bud, false, '', 'bridge.budget.budget'), 'に対し、', h('span', { 'class': 'nb' }, shortNode(sel))]));
+    main.appendChild(box1);
+    if (premise(sel, 'carry')) box1.appendChild(h('p', { 'class': 'small', text: '計算の方法：共通の式。数量・売価は取引先・製品ごとに、そのほかの差は月平均で、差の' + pct(D.assumptions[sel].carry) + 'が続くとする（一度だけの費用＝標準原価の改定は除く）。' + rebateText() }));
+    if (sel === BASE) keepNote(box1);
+    if (sel !== BASE) {
+      var lc = obj(get(D, 'landing', 'common', sel));
+      var parts = [['carry', '差が続く分', 'carry'], ['volume', '数量', 'volume'], ['material', '材料', 'material'], ['fx', '為替', 'usd']].filter(function (x) { return num(lc[x[0]]) !== null; });
+      var p = h('p', { 'class': 'small' }, ['基本ケースとの差 ', money(drv('landing_vs_base', sel), true, 'b', 'derived.landing_vs_base.' + sel)]);
+      if (parts.length) {
+        p.appendChild(doc.createTextNode('（内訳：'));
+        parts.forEach(function (x, i) {
+          if (i) p.appendChild(doc.createTextNode('、'));
+          p.appendChild(h('span', { 'class': x[0] === 'fx' && FX ? null : 'nb' }, x[0] === 'fx' && FX ? fxCase(lc) : [(premise(sel, x[2]) || x[1]) + ' ', money(lc[x[0]], true, '', 'landing.common.' + sel + '.' + x[0])]));
+        });
+        p.appendChild(doc.createTextNode('）'));
+      }
+      box1.appendChild(p);
+    }
+    renderRange(fig);
+    var past = side;                                     /* 過去の外れを置く列 */
+    if (FX) { renderFx(side); side = fig; past = box1; }
+    /* 横：参考 */
+    var offv = num(get(D, 'bridge', 'official', 'official'));
+    if (offv !== null) {
+      side.appendChild(h('p', { style: 'font-size:16px' }, [officialName() + ' ', money(offv, false, 'b', 'bridge.official.official'), PROV_OFFICIAL ? tag() : null]));
+      side.appendChild(h('p', { 'class': 'small', style: 'margin-bottom:6px' }, [sel + 'ケースは、これより ', money(drv('landing_vs_official', sel), true, 'b', 'derived.landing_vs_official.' + sel)].concat(FX ? ['（着地に入れた為替の全額 ', money(FX.total[sel], true, '', 'fx_in.total.' + sel), '）'] : [], ['。公式フォーキャストを直すかはCFOが決める。'])));
+    } else if (str(META.official_note)) side.appendChild(h('p', { 'class': 'small', text: META.official_note }));
+    var pv = get(D, 'previous', 'common');
+    if (pv && typeof pv === 'object') side.appendChild(h('p', { 'class': 'small', style: 'margin-bottom:6px' }, ['前回' + closeName(-1) + 'の見込み ', money(pv.before, false, 'b', 'previous.common.before'), ' との差 ', money(get(D, 'derived', 'landing_vs_previous'), true, 'b', 'derived.landing_vs_previous')].concat(num(get(D, 'derived', 'previous_fx')) === null ? [] : ['（うち為替 ', money(D.derived.previous_fx, true, '', 'derived.previous_fx'), '）'], ['。基本ケースどうし。'])));
+    side.appendChild(h('p', { 'class': 'small' }, ['参考：今の式（以前からの月次報告。' + sel + 'ケース、続く割合' + pct(get(D, 'now_assumptions', sel, 'carry')) + '）　', money(get(D, 'landing', 'now', sel), false, 'b', 'landing.now.' + sel)]));
+    if (str(META.backtest_note)) side.appendChild(h('p', { 'class': 'small', text: META.backtest_note + '。' }));
+    var bt = obj(D.backtest), years = Object.keys(bt).filter(function (k) { return /^\d{4}$/.test(k); }).sort();
+    if (FX && get(FX, 'miss')) missTable().forEach(function (x) { if (x) past.appendChild(x); });
+    if (years.length) {
+      var unit = typeof bt.unit === 'string' && bt.unit ? bt.unit : '億円';
+      var conv = unit === '百万円';
+      var body = function () { var tb = h('tbody');
+      years.forEach(function (y) {
+        var r = obj(bt[y]);
+        tb.appendChild(h('tr', null, [h('th', { scope: 'row', text: y + '年度' })].concat(['budget', 'now', 'common'].map(function (k) {
+          var t = conv ? fmt(r[k], 2, 1, false) : fmt(r[k], 0, 2, false);
+          return h('td', null, t === null ? NA : numb(t, 'backtest.' + y + '.' + k));
+        }))));
+      });
+      return tb; };
+      var byYear = function () { var tb = body(); return h('table', null, [
+        h('caption', { text: '終わった' + years.length + '年度の、着地と実績の外れの平均（' + (conv ? '億円' : unit) + '）' }),
+        h('thead', null, h('tr', null, [h('th', { scope: 'col', text: '年度' }), h('th', { scope: 'col', text: '予算どおり' }), h('th', { scope: 'col' }, ['今の式', h('br'), '（' + pct(get(D, 'keep', 'now_rate')) + '）']), h('th', { scope: 'col' }, ['共通の式', h('br'), '（' + pct(get(D, 'assumptions', BASE, 'carry')) + '）'])])),
+        tb
+      ]); };
+      if (FX && get(FX, 'miss')) {
+        var yb = h('button', { type: 'button', 'class': 'go', style: 'margin-top:4px', text: '年度ごと・ほかの計算の外れを見る' });
+        yb.addEventListener('click', function () { opener = yb; trail = []; openBasis({ name: '過去の外れ：年度ごと（基本ケース）', value: null, kind: 'text', inputs: [], how: '終わった年度の、6月〜2月締めの9回の、着地と実績の差の大きさの平均。共通の式＝この画面のランニングアウトルック（為替を入れた後）。今の式＝以前からの月次報告と同じ、差の月平均の' + pct(get(D, 'keep', 'now_rate')) + 'が続くとする計算。', period: years.join('・') + '年度', source: '損益の表と売上の明細', note: null, table: byYear }); });
+        past.appendChild(yb);
+        return;
+      }
+      side.appendChild(h('div', { 'class': 'tw' }, byYear()));
+    }
+    side.appendChild(h('p', { 'class': 'small', text: '6月〜2月締めの9回の外れの大きさを平均（どれも基本ケース）。今の式＝以前からの月次報告と同じ、差の月平均の' + pct(get(D, 'keep', 'now_rate')) + 'が続くとする計算。' }));
+  }
+  /* 着地に入れた為替。会社ごとの額、使ったレート、感応度。通貨ごとの表と、過去の外れの年度別は、押すと出る */
+  var FX = get(D, 'fx_in') && typeof D.fx_in === 'object' ? D.fx_in : null, UNIT = { USD: '1ドル', CNY: '1元', MXN: '1ペソ' }, OWN = { '1000': 'USD', '2000': 'USD', '3000': 'CNY', '4000': 'MXN' };
+  function yen2(v) { return fmt(v, 0, 2, false); }
+  function renderFx(fig) {
+    var box = h('div', { 'class': 'fxbox' });
+    box.appendChild(h('p', { 'class': 'sub-h', style: 'margin-top:0' }, ['着地に入れた為替 ', money(FX.total[sel], true, 'b', 'fx_in.total.' + sel)]));
+    box.appendChild(h('p', { 'class': 'small' }, ['入れる前 ', money(FX.before[sel], false, '', 'fx_in.before.' + sel), ' → 入れた後 ', money(landingOf(sel), false, 'b', landKey(sel)), sel === BASE ? '' : '。' + sel + 'は、見通しのレートを' + pct(Math.abs(FX.case_rates[sel].move)) + 'の' + (FX.case_rates[sel].move > 0 ? '円安' : '円高') + 'にする' + (Object.keys(obj(FX.case_rates[sel].rates)).length ? '（' : '') + ['USD', 'CNY', 'MXN'].filter(function (c) { return has(FX.case_rates[sel].rates, c); }).map(function (c) { return UNIT[c] + yen2(FX.case_rates[sel].rates[c]) + '円'; }).join('、') + (Object.keys(obj(FX.case_rates[sel].rates)).length ? '）' : '') + '。下の表と説明は基本ケース。']));
+    arr(FX.notices).forEach(function (x) { box.appendChild(h('p', { 'class': 'small b', text: '注意：' + str(x.name) + 'の' + str(x.kind) + 'は' + str(x.treat) + '。' + str(x.why) })); });
+    var firms = Object.keys(obj(FX.by)), dg = digitsOf(firms.map(function (e) { return FX.by[e]; }));
+    box.appendChild(h('table', { 'class': 'fxt' }, [
+      h('thead', null, h('tr', null, ['会社', '着地への影響', '予算 → 見通しのレート'].map(function (t) { return h('th', { scope: 'col', text: t }); }))),
+      h('tbody', null, firms.map(function (e) {
+        var c = OWN[e], r = obj(get(FX, 'rates', c)), b = num(get(r, 'budget', e));
+        return h('tr', null, [h('th', { scope: 'row', 'class': e === 'ADJ' ? null : 'firm', text: e === 'ADJ' ? '連結・換算の端数' : entName(e) }), h('td', null, money(FX.by[e], true, 'b', 'fx_in.by.' + e, dg)), h('td', { text: e === 'ADJ' ? '' : num(r.rate) === null ? '予算のまま' : b === null ? NA : UNIT[c] + ' ' + yen2(b) + ' → ' + yen2(r.rate) + '円' + (r.estimated ? '（仮）' : '') })]);
+      }))]));
+    var w = obj(FX.why), past = Object.keys(obj(FX.words)).filter(function (e) { return FX.words[e].past !== 'なし'; });
+    if (has(w, 'entity')) {
+      var own = str(get(FX, 'currency_names', w.currency));
+var wk = function (k) { return 'fx_in.part.' + k + '.' + w.entity; };
+      box.appendChild(h('p', { 'class': 'small' }, [entName(w.entity) + '：売上の約' + fmt(w.usd_share * 100, 0, 0, false) + '%がドル建て。1ドル＝予算' + sigText(w.per_usd[0], 4, 1, false) + own + '→見通し' + sigText(w.per_usd[1], 4, 1, false) + own + 'の' + own + '高で（' + entName(w.entity) + 'の予算は1ドル' + sigText(w.usd_budget, 5, 0, false) + '円）、' + own + 'に直した売上が減る（', money(w.sales, true, 'b', wk('tx_sales'), 2), '）。ドル建ての仕入れは安くなる（', money(w.purchases, true, '', wk('tx_purchases'), 2), '）。円に直すと', w.tr > 0 ? '増え（' : '減り（', money(w.tr, true, '', wk('tr'), 2), '）、', h('span', { 'class': 'nb' }, ['ほかの分 ', money(w.rest, true, '', 'fx_in.why.rest', 2), '。'])]));
+    }
+    var s = obj(FX.sensitivity), t = [];
+    if (num(s.yen) !== null) t = t.concat(['1ドルが1円の円安で（元・ペソも同じ割合で動く場合） ', money(s.yen, true, 'b', 'fx_in.sensitivity.yen')]);
+    if (num(s.peso) !== null) t = t.concat(['。1ドルが1ペソのペソ安で', h('span', { 'class': 'nb' }, [' ', money(s.peso, true, 'b', 'fx_in.sensitivity.peso'), '。'])]);
+    if (t.length) box.appendChild(h('p', { 'class': 'small' }, num(s.peso) === null ? t.concat('。') : t));
+    box.appendChild(h('p', { 'class': 'small', text: '見通しのレートは' + str(FX.label) + '。' + (past.length ? past.map(entName).join('・') + 'の' + FX.words[past[0]].past + 'は、実際のレートで計算。' : '') + str(FX.checked_text) }));
+    var b = h('button', { type: 'button', 'class': 'go', style: 'margin-top:4px', text: '要因ごと・通貨ごとの表を見る' });
+    b.addEventListener('click', function () { opener = b; trail = []; openBasis(currencyBasis()); });
+    box.appendChild(b);
+    fig.appendChild(box);
+  }
+  function currencyBasis() {
+    var order = ['USD', 'CNY', 'MXN'].filter(function (c) { return has(FX.currency, c); }).concat(Object.keys(obj(FX.currency)).filter(function (c) { return !UNIT[c]; }));
+    var used = order.filter(function (c) { return UNIT[c] && has(obj(FX.rates), c); }).map(function (c) { var r = FX.rates[c]; return UNIT[c] + '：予算 ' + Object.keys(obj(r.budget)).map(function (e) { return entName(e) + yen2(r.budget[e]) + '円'; }).join('・') + '、見通し ' + yen2(r.rate) + '円'; }).join('。');
+    var past = Object.keys(obj(FX.words)).map(function (e) { var w = FX.words[e]; return entName(e) + 'は' + (w.past === 'なし' ? '' : w.past + 'が実際のレート、') + w.ahead + 'が見通し'; }).join('。');
+    return { name: '着地に入れた為替：要因ごと・通貨ごと（基本ケース）', value: null, kind: 'text', inputs: [], how: '残りの月の営業利益を、見通しのレートで円に直した額 − 予算のレートのままの額。上の表は、レートの使い道を1つずつ替えた差。下の表は、通貨を1つずつ替えた差。', period: past, source: '為替の表（架空）と、売上の明細', note: (used ? used + '。' : '') + str(FX.label) + '。費用は会社の通貨とみなしている。材料の元の通貨は未確認。為替予約は含まない。「端数」は、連結・換算の端数。',
+      table: function () {
+        var names = obj(FX.part_names), keys = Object.keys(obj(FX.parts)), all = Object.keys(obj(FX.by));
+        var cell = function (v) { return h('td', { text: fmt(v, SHIFT, 2, true) }); };
+        var table = function (title, first, rows) {
+          return h('table', { 'class': 'tight fxw' }, [h('caption', { text: title }), h('thead', null, h('tr', null, [first].concat(all.map(function (e) { return e === 'ADJ' ? '端数' : entName(e); }), ['合計']).map(function (t) { return h('th', { scope: 'col', text: t }); }))),
+            h('tbody', null, rows.concat(h('tr', { 'class': 'b' }, [h('th', { scope: 'row', text: '合計' })].concat(all.map(function (e) { return h('td', null, numb(fmt(FX.by[e], SHIFT, 2, true), 'fx_in.by.' + e)); }), [h('td', null, numb(fmt(FX.total[BASE], SHIFT, 2, true), 'fx_in.total.' + BASE))]))))]);
+        };
+        var line = function (name, by, total, key, part) { return h('tr', null, [h('th', { scope: 'row', text: name })].concat(all.map(function (e) { return part ? h('td', null, numb(fmt(by[e], SHIFT, 2, true), 'fx_in.part.' + part + '.' + e)) : cell(by[e]); }), [h('td', null, numb(fmt(total, SHIFT, 2, true), key))])); };
+        return h('div', null, [table('会社×要因', '要因', keys.map(function (k) { return line(str(names[k]) || k, FX.parts[k], FX.part_total[k], 'fx_in.part_total.' + k, k); })),
+          table('会社×通貨', '通貨', order.map(function (c) { return line(str(get(FX, 'currency_names', c)) || c, FX.currency[c], FX.currency_total[c], 'fx_in.currency_total.' + c); }))]);
+      } };
+  }
+  /* 過去の外れの3列。全体、会社ごとの合計、打ち消しで消えた割合 */
+  function missTable() {
+    var M = obj(FX.miss), a = obj(get(M, 'before', 'all')), z = obj(get(M, 'after', 'all'));
+    return [h('div', { 'class': 'tw' }, h('table', { 'class': 'misst' }, [
+      h('caption', { text: '過去の外れの大きさ（終わった' + arr(get(D, 'keep', 'years')).length + '年度・' + get(D, 'keep', 'count') + '回の平均、億円。打ち消し＝会社どうしで消えた割合）' }),
+      h('thead', null, h('tr', null, ['基本ケース', '連結全体', '会社ごとの合計', '打ち消し'].map(function (t) { return h('th', { scope: 'col', text: t }); }))),
+      h('tbody', null, [['為替を入れる前', 'before', a], ['為替を入れた後', 'after', z]].map(function (r) {
+        var q = 'fx_in.miss.' + r[1] + '.all.';
+        return h('tr', null, [h('th', { scope: 'row', text: r[0] }), h('td', null, numb(fmt(r[2].whole, 0, 2, false), q + 'whole')), h('td', null, numb(fmt(r[2].each, 0, 2, false), q + 'each')), h('td', null, numb(fmt(r[2].offset, 0, 0, false) + '%', q + 'offset'))]);
+      }))])),
+      z.each < a.each && z.whole > a.whole ? h('p', { 'class': 'small', text: '為替を入れると、会社ごとの外れは縮むが、会社どうしの打ち消し合いが減るので、連結全体の外れは大きくなる。' }) : null];
+  }
+  /* 続く割合の決め方。短い文と、割合ごとの表 */
+  function keepText() {
+    var K = obj(D.keep), n = arr(K.years).length;
+    if (!n || num(K.best) === null) return '終わった年度の記録がないため、' + pct(K.rate) + 'の根拠は出せない。';
+    var miss = function (r) { return fmt(obj(arr(K.rows).filter(function (x) { return x.rate === r; })[0]).miss, 0, 2, false) + '億円'; };
+    return '続く割合' + pct(K.rate) + 'は、作成した本人が決めた。' + (K.best === K.rate ? '過去' + n + '年の外れの平均は' + miss(K.rate) + '。' : '過去' + n + '年では、' + pct(K.best) + 'のほうが外れが小さい（' + miss(K.best) + '。' + pct(K.rate) + 'は' + miss(K.rate) + '）。') + n + '年分しかない。';
+  }
+  function keepNote(box) {
+    var K = obj(D.keep), rows = arr(K.rows);
+    if (!rows.length) return;
+    box.appendChild(h('p', { 'class': 'small', text: keepText() }));
+    var b = h('button', { type: 'button', 'class': 'go', style: 'margin-top:4px', text: '割合ごとの外れと着地を見る' });
+    b.addEventListener('click', function () {
+      opener = b; trail = [];
+      openBasis({ name: '続く割合の決め方（基本ケース）', value: null, kind: 'text', inputs: [], how: keepText(), period: arr(K.years).length ? '外れは、' + K.years.join('・') + '年度の6月〜2月締めの' + K.count + '回の平均。着地は、' + str(META.close_label) : str(META.close_label), source: '損益の表と売上の明細から、共通の式で計算',
+        note: (K.by_close ? '締める月ごとに見ると、いちばん合う割合は' + pct(K.by_close.min) + 'から' + pct(K.by_close.max) + 'までばらつく。割合を選んだ年と、外れを試した年が同じなので、外れは実際より小さく見えやすい。' : '') + K.trials + 'つの割合だけを比べたので、間の割合のほうが外れが小さいことはある。続く割合だけを動かした着地で、数量・材料の前提とレートは動かしていない。上振れ・下振れとは別のもの。',
+        table: function () {
+          return h('table', { 'class': 'tight' }, [h('thead', null, h('tr', null, ['続く割合', '過去の外れ', '着地', '予算との差'].map(function (t) { return h('th', { scope: 'col', text: t }); }))), h('tbody', null, rows.map(function (r, i) {
+            var q = 'keep.rows[' + i + '].';
+            return h('tr', { 'class': r.rate === K.rate ? 'b' : null }, [h('th', { scope: 'row', text: pct(r.rate) + (r.rate === K.rate ? '（基本）' : '') }), h('td', null, num(r.miss) === null ? NA : numb(fmt(r.miss, 0, 2, false), q + 'miss')), h('td', null, numb(fmt(r.landing, SHIFT, 2, false), q + 'landing')), h('td', { 'class': amountClass(r.vs_budget).trim() }, numb(fmt(r.vs_budget, SHIFT, 2, true), q + 'vs_budget'))]);
+          }))]);
+        } });
+    });
+    box.appendChild(b);
+  }
+  function renderRange(fig) {
+    var vals = {}, pts = [], budget = budgetValue();
+    CASES.forEach(function (c) { vals[c] = landingOf(c); if (vals[c] !== null) pts.push(vals[c]); });
+    if (!pts.length) { fig.appendChild(h('p', { 'class': 'hint', text: NA })); return; }
+    if (budget !== null) pts.push(budget);
+    var lo = Math.min.apply(null, pts), hi = Math.max.apply(null, pts);
+    function pos(x) { return hi > lo ? (x - lo) / (hi - lo) * 100 : 50; }
+    var up = vals['上振れ'], dn = vals['下振れ'];
+    var box = h('div', { 'class': 'rng' });
+    box.appendChild(h('div', { 'class': 'axis', 'aria-hidden': 'true' }));
+    if (up !== null && dn !== null) {
+      box.appendChild(h('div', { 'class': 'band', 'aria-hidden': 'true', style: 'left:' + pos(Math.min(up, dn)).toFixed(3) + '%;width:' + Math.abs(pos(up) - pos(dn)).toFixed(3) + '%' }));
+    }
+    function mark(name, x, row, anchor, isBud) {
+      if (x === null) return;
+      var on = name === sel;
+      box.appendChild(h('div', { 'class': 'tick' + (isBud ? ' bud' : '') + (on ? ' sel' : ''), 'aria-hidden': 'true', style: 'left:' + pos(x).toFixed(3) + '%' }));
+      var lab = numb(name + ' ' + oku(x, false), isBud ? 'bridge.budget.budget' : landKey(name), 'lab ' + row + ' ' + anchor + (on ? ' sel' : ''));
+      lab.setAttribute('style', 'left:' + pos(x).toFixed(3) + '%');
+      box.appendChild(lab);
+    }
+    var dnLeft = !(up !== null && dn !== null && dn > up);
+    mark(BASE, vals[BASE], 'r1', 'c', false);
+    mark('下振れ', dn, 'r2', dnLeft ? 'r' : 'l', false);
+    mark('上振れ', up, 'r2', dnLeft ? 'l' : 'r', false);
+    mark('予算', budget, 'r3', 'c', true);
+    fig.appendChild(box);
+    var cap = h('p', { 'class': 'small' }, ['上振れと下振れの幅 ', money(sub(up, dn), false, 'b', diffBasis('上振れと下振れの幅', landKey('上振れ'), landKey('下振れ'), '上振れの着地', '下振れの着地')), '　実線＝3つのケース、破線＝予算（図の数字は億円）']);
+    fig.appendChild(cap);
+  }
+
+  /* 橋の続き：価格の再交渉の試算。未合意なので、破線で描く。基本ケースだけ */
+  function trialRows() {
+    var T = obj(D.talks), left = num(T.short_after);
+    if (sel !== BASE || num(T.effect) === null || num(T.landing_after) === null || left === null || T.effect < 0.5 * (SHIFT ? 1 : 0.01)) return [];
+    return [{ label: '未合意の試算（価格の再交渉）', value: T.effect, kind: 'delta', trial: true, basis: 'talks.effect' },
+      { label: '試算どおりなら', value: T.landing_after, kind: 'level', trial: true, basis: 'talks.landing_after' },
+      { label: left > 0 ? '試算後も残る不足' : '試算後、予算を上回る額', value: Math.abs(left), kind: 'short', back: left < 0, trial: true, basis: 'talks.short_after' }];
+  }
+  /* ---- 2 予算までの橋 ---- */
+  function renderS2() {
+    var box = clear(byId('s2'));
+    setTag('tag2', PROV_LANDING);
+    if (IS_HOLD) { box.appendChild(holdBox()); return; }
+    var b = obj(get(D, 'bridge', 'budget', sel));
+    var sh = num(b.short);
+    var cb = 'bridge.budget.' + sel + '.', two = obj(get(D, 'case_bridge', sel));
+    var going = [{ label: 'このまま続く分', value: b.carry, kind: 'delta', basis: cb + 'carry' }];
+    if (sel !== BASE && num(two.continued) !== null && num(two.premise) !== null) {
+      going = [{ label: '続く分（' + premise(sel, 'carry').replace('差の続く割合', '') + '）', value: two.continued, kind: 'delta', basis: 'case_bridge.' + sel + '.continued' },
+        { label: FX ? '数量・材料の前提' : '数量・材料・為替の前提', value: two.premise, kind: 'delta', basis: 'case_bridge.' + sel + '.premise' }];
+    }
+    if (num(b.fx) !== null) going.push({ label: '為替', value: b.fx, kind: 'delta', basis: cb + 'fx' });
+    box.appendChild(waterfall([
+      { label: '予算', value: b.budget, kind: 'level', basis: 'bridge.budget.budget' },
+      { label: '既に出た差', value: b.gap, kind: 'delta', basis: 'bridge.budget.gap' }].concat(going, [
+      { label: '着地（' + sel + 'ケース）', value: b.landing, kind: 'level', basis: landKey(sel) },
+      { label: 'まだ埋まらない額', value: b.short, kind: 'short', basis: cb + 'short', words: sh === null ? null : (sh > 0 ? '予算に不足' : (sh < 0 ? '予算を上回る' : null)) }
+    ], trialRows())));
+    box.appendChild(note('橋＝予算から着地まで、差を順に並べた図。続く分は、残りの月の数量に合わせて計算するため、差に割合を掛けただけの額とは違う。' + ROUND_NOTE + '。'));
+  }
+
+  /* ---- 3 リスクと機会 ---- */
+  /* 額はどれも、基本ケースからの増減。ケースのボタンでは変わらないので、開いたときに1回だけ描く */
+  function overWords(v) { return v > 0 ? '不足' : '上回る'; }
+  function renderRO() {
+    var R = IS_HOLD ? null : D.ro, box = clear(byId('s-ro')), T = '3　リスクと機会';
+    setTag('tagr', PROV_LANDING && !!R);
+    if (!R || typeof R !== 'object' || num(R.base) === null) {
+      heading('hrx', T, null);
+      if (IS_HOLD) box.appendChild(holdBox());
+      box.appendChild(h('p', IS_HOLD ? { 'class': 'note' } : null, IS_HOLD ? '着地を出していないため、リスクと機会の額も出していない。' : closedN() >= 12 ? '年度の末で、残りの月がないため、リスクと機会は出していない。' : 'この締めでは、着地の幅を計算できないため、リスクと機会は出していない。'));
+      return;
+    }
+    var gap = function (v) { return num(v) === null || num(R.budget) === null ? null : R.budget - v; };
+    var gb = gap(R.base), gu = gap(R.up), gd = gap(R.down), sk = function (c) { return 'bridge.budget.' + c + '.short'; };
+    var amt = function (v, c) { return money(Math.abs(v), false, '', sk(c)); };
+    if (gu !== null && gd !== null) {
+      heading('hrx', T, gu > 0 && gd > 0 ? ['良いほうに動いても、予算に', amt(gu, '上振れ'), '届かない'] : gu <= 0 && gd <= 0 ? ['悪いほうに動いても、予算を', amt(gd, '下振れ'), '上回る']
+        : gb > 0 ? ['良いほうに動けば、予算を', amt(gu, '上振れ'), '上回る'] : ['悪いほうに動くと、予算に', amt(gd, '下振れ'), '届かない']);
+    } else heading('hrx', T, null);
+    box.appendChild(h('p', { 'class': 'small', text: '金額は年間の営業利益。「年間の利益への影響」は、基本ケースからの増減。上のケースを切り替えても、この章の数字は変わらない。' }));
+
+    function side(cls, title, v, c) {
+      var g = gap(v), kids = [];
+      if (c !== BASE) kids = ['基本から', money(sub(v, R.base), true, '', 'derived.landing_vs_base.' + c), '。'];
+      if (g !== null) kids.push(h('span', { 'class': 'nb' }, ['予算', c === BASE ? money(R.budget, false, '', 'bridge.budget.budget') : null, g > 0 ? 'に' : 'を', amt(g, c), overWords(g)]));
+      return h('div', { 'class': 'ro-box ' + cls }, [h('h3', { text: title }), h('p', { 'class': 'key' }, money(v, false, '', landKey(c))), h('p', null, kids)]);
+    }
+    box.appendChild(h('div', { 'class': 'ro3' }, [side('dn', '悪いほう（下振れケース）', R.down, '下振れ'), side('', '基本の着地', R.base, BASE), side('up', '良いほう（上振れケース）', R.up, '上振れ')]));
+
+    function table(title, cls, rows) {
+      box.appendChild(h('h3', { 'class': 'ro-h ' + cls, text: title }));
+      if (!rows.length) { box.appendChild(h('p', { 'class': 'small', text: '額の出るものはない。' })); return; }
+      var H = ['何が起きたら', '年間の利益への影響', 'そのときの着地', '起こりやすさと根拠', '見張る数字', '次にやること（案）'];
+      box.appendChild(h('table', { 'class': 'ro stack', 'aria-label': title }, [
+        h('thead', null, h('tr', null, H.map(function (t) { return h('th', { scope: 'col', text: t }); }))),
+        h('tbody', null, rows.map(function (r) {
+          var land = { name: '着地（' + str(r.name) + '場合）', value: r.landing, unit: '百万円', signed: false, kind: 'sum', how: '基本ケースの着地に、この1つだけが起きたときの増減を足した額。', inputs: [{ name: '基本ケースの着地', value: R.base, unit: '百万円', sign: 1, ref: landKey(BASE) }, { name: str(r.name), value: r.effect, unit: '百万円', sign: 1, ref: str(r.ref) }], period: get(BASIS, landKey(BASE), 'period'), source: get(BASIS, landKey(BASE), 'source') };
+          return h('tr', { 'data-ro': str(r.id) }, [
+            h('th', { scope: 'row' }, [str(r.name), h('span', { 'class': 'sub', text: str(r.when) + (r.own === true ? '。自分たちで動かせる' : '') })]),
+            h('td', { 'data-l': H[1], 'class': 'b' }, money(r.effect, true, '', str(r.ref))),
+            h('td', { 'data-l': H[2], 'class': 'b' }, money(r.landing, false, '', land)),
+            h('td', { 'data-l': H[3] }, [h('span', { 'class': 'b', text: str(r.odds) }), h('span', { 'class': 'sub' }, whyKids(str(r.why)))]),
+            h('td', { 'data-l': H[4], text: str(r.watch) }), h('td', { 'data-l': H[5], text: str(r.next) })]);
+        }))]));
+    }
+    table('リスク：利益が減るおそれ', 'neg', arr(R.risks));
+    var B = R.big;
+    if (B && num(B.effect) !== null) {
+      box.appendChild(h('div', { 'class': 'ro-big' }, [
+        h('p', { 'class': 'b' }, ['起きたときの打撃が大きいもの：' + str(B.name) + '　', money(B.effect, true, '', str(B.ref))]),
+        h('p', { text: (str(B.when) && str(B.name).indexOf(str(B.when)) < 0 ? '対象の月：' + str(B.when) + '。' : '') + str(B.why) + '。' + (num(B.share) === null ? '' : '締めた月の外部売上の' + pct(B.share) + 'を占める。') + '価格の再交渉の相手でもあるので、交渉の前に、契約の期間と相手の意向を確かめる。' })]));
+    } else box.appendChild(h('div', { 'class': 'ro-big' }, h('p', null, [h('span', { 'class': 'b', text: '起きたときの打撃が大きいもの：' }), noBig()])));
+    table('機会：条件がそろえば、利益が増える額（試算）', 'pos', arr(R.chances));
+
+    var K = obj(R.baked), by = obj(K.by), t = num(K.total);
+    box.appendChild(h('h3', { 'class': 'ro-h', text: 'すでに起きていて、基本の着地に入っているもの' }));
+    if (t === null) box.appendChild(h('p', { text: '工場の費用の内訳が未提出のため、出していない。' }));
+    else {
+      var es = Object.keys(ENT).concat('ADJ').filter(function (e) { return num(by[e]) !== null && (e !== 'ADJ' || Math.abs(by[e]) >= 0.5 * (SHIFT ? 1 : 0.01)); }), bd = digitsOf(es.map(function (e) { return by[e]; }));
+      box.appendChild(h('p', null, [(t < 0 ? '工場の固定費を、作った分で回収しきれていない：' : '工場の固定費の回収は、予算より多い：') + halfName(false) + 'で', money(t, true, 'b', str(K.ref)), '（'].concat(es.map(function (e, i) { return h('span', { 'class': 'nb' }, [entName(e), money(by[e], true, '', bakedRef(e), bd), i < es.length - 1 ? '、' : '']); }), '）。原因が生産量かは未確認。')));
+    }
+
+    /* 続く割合50%は、予算を超えている締めでは、下振れの側に入る */
+    var lc = ['上振れ', '下振れ'].filter(function (c) { return num(get(D, 'assumptions', c, 'carry')) === 0.5; })[0] || '上振れ';
+    var uc = num(get(D, 'assumptions', lc, 'carry')), ks = arr(get(D, 'keep', 'rows')), ki = -1, li = -1;
+    ks.forEach(function (r, i) { if (uc === null || Math.abs(r.rate - uc) >= 1e-9) return; if (num(r.landing) !== null) li = i; if (num(r.miss) !== null) ki = i; });
+    /* ほかの行と同じく為替込み：続く割合だけを替えた着地 − 基本の着地（1章のケースの内訳は、為替を分けた額） */
+    var ue = li < 0 ? null : sub(ks[li].landing, R.base), ub = li < 0 ? null : diffBasis('続く割合を' + pct(uc) + 'に替えたときの増減（為替込み）', 'keep.rows[' + li + '].landing', landKey(BASE), '続く割合が' + pct(uc) + 'の着地', '基本ケースの着地');
+    var UP = uc === null ? null : [lc + 'ケースは、差の続く割合が' + pct(uc) + 'になる前提', ue === null ? '' : '（為替込みで', ue === null ? null : money(ue, true, '', ub), ue === null ? '' : '）', 'を含む。', ki < 0 ? '過去の外れは、この締めでは確かめられず、根拠が弱い。' : '過去の外れは', ki < 0 ? null : numb(fmt(ks[ki].miss, 0, 1, false) + '億円', 'keep.rows[' + ki + '].miss'), ki < 0 ? '' : 'で、根拠が弱い。'];
+    /* 注は計算側の文。続く割合の行だけは、額を押せるように、ここで組み立てる */
+    var ln = arr(R.notes).map(str).map(function (x) { return uc !== null && /^(上振れ|下振れ)ケースの続く割合/.test(x) ? UP : [x]; });
+    box.appendChild(h('ul', { 'class': 'notes ro-n' }, ln.concat([
+      ['悪いほう・良いほうは、続く割合・数量・材料・為替を同時に動かした結果。価格の再交渉と、取引先を失う場合は入っていない。'],
+      ['「未確認」は、起こりやすさを示すデータがないという意味。']
+    ]).map(function (x) { return h('li', null, x); })));
+  }
+  /* 取引先を失う場合を出さない理由。選び方は payload.py の risks_and_chances と同じ（売価の差がいちばん悪い取引先） */
+  function noBig() {
+    var c = arr(get(D, 'drill', 'customer')).reduce(function (m, r) { return Array.isArray(r) && num(r[2]) !== null && (m === null || r[2] < m[2]) ? r : m; }, null);
+    if (c === null) return '取引先ごとの売価の差のデータがないため、出していない。';
+    var who = c[2] < 0 ? '不足がいちばん大きい取引先' : '売価の差がいちばん悪い取引先', next = closedN() + (str(c[0]) === '1000' || str(c[0]) === '2000' ? 1 : 4);
+    return next > 12 ? who + 'には、これから来る月がないため、出していない。' : who + 'の注文が全部なくなっても、利益はほとんど減らない試算のため、出していない。';
+  }
+  /* 根拠の文の「○%なら○億円」（過去の外れ）は、続く割合の表と同じ額なら、押せる数字にする */
+  function whyKids(t) {
+    var ks = arr(get(D, 'keep', 'rows')), out = [], at = 0;
+    t.replace(/(\d+)%なら([\d.]+億円)/g, function (all, p, v, pos) {
+      for (var i = 0; i < ks.length; i++) if (pct(ks[i].rate) === p + '%' && num(ks[i].miss) !== null && fmt(ks[i].miss, 0, 1, false) + '億円' === v) { out.push(t.slice(at, pos) + p + '%なら', numb(v, 'keep.rows[' + i + '].miss')); at = pos + all.length; break; }
+      return all;
+    });
+    return out.concat(t.slice(at));
+  }
+  /* 会社ごとの「固定費の回収の差」の根拠。4段目の行の名前で探す */
+  function bakedRef(e) {
+    if (has(BASIS, 'ro.baked.' + e)) return 'ro.baked.' + e;
+    var r = rowsOf('plant', e).filter(function (x) { return str(x[2]) === '固定費の回収の差'; })[0];
+    return r ? 'breakdown.plant.' + e + '.' + str(r[1]) : null;
+  }
+
+  /* 事実カードの番号 → 根拠。カードの「値の場所」から、画面の数字の根拠につなぐ */
+  function metricOf(path) {
+    var f = /^factors\[(\d+)\]/.exec(path), k = /^kpi\.(\w+)\./.exec(path);
+    if (f) return FACTORS[+f[1]] ? (FACTORS[+f[1]].unconfirmed ? 'unknown' : str(FACTORS[+f[1]].key)) : '';
+    if (k) return k[1];
+    if (path.indexOf('drill.customer') === 0) return 'customer_price';
+    if (path.indexOf('talks.') === 0) return 'talks';
+    if (path.indexOf('fx_in.') === 0) return path.indexOf('fx_in.rates.') === 0 ? 'rate_' + path.split('.')[2].toLowerCase() : 'landing_fx';
+    return /^(landing\.common\.(上振れ|下振れ)\.landing|bridge\.budget\.(上振れ|下振れ)\.short)$/.test(path) ? 'landing_up' : (/^(landing\.common|previous\.common)/.test(path) ? 'landing' : '');
+  }
+  function cardBasis(id) {
+    var c = arr(D.cards).filter(function (x) { return x && x.id === id; })[0], b = null;
+    if (!c || num(c.value) === null) return null;
+    var src = arr(c.source).map(function (x) { return /^bridge\.budget\.(基本|上振れ|下振れ)\.budget$/.test(x) ? 'bridge.budget.budget' : x; }), m = /^drill\.customer\[(\d+)\]$/.exec(src[0] || '');
+    if (m) { var r = arr(get(D, 'drill', 'customer'))[+m[1]]; b = r ? rowBasis('price', str(r[0]), str(r[1]), null, r[2]) : null; }
+    else if (src.length === 2) b = diffBasis('', src[0], src[1], 'もとの値', '比べる相手');
+    else b = basisOf(src[0]);
+    var gaps = arr(get(D, 'unchecked_by', metricOf(str(src[0]))));
+    return { card: '事実カード ' + id + '（' + str(c.state) + '。元の仕訳と' + (gaps.length ? '、一部は未照合：' + gaps.join('、') : '照合済み') + '）', name: str(c.metric) + '：' + str(c.subject) + (c.compare ? '（比較：' + c.compare + '）' : ''), value: c.value, unit: c.unit, signed: !!c.compare,
+      formula: b ? b.formula : null, how: str(c.method), kind: b ? b.kind : 'text', inputs: b ? b.inputs : [], period: b ? b.period : str(c.period), source: b ? b.source : '', note: b ? b.note : null };
+  }
+
+  /* ---- 0 はじめに見る3つ（決まった型。AIの文ではない） ---- */
+  function jump(id) { var e = byId(id); e.scrollIntoView({ block: 'start' }); e.focus({ preventScroll: true }); }
+  /* 届かない額の下の1行：ケースの着地の幅 */
+  function rangeLine() {
+    var R = D.ro;
+    if (!R || num(R.down) === null || num(R.up) === null) return null;
+    return h('p', { 'data-t': 'ro-range' }, ['着地は、', h('span', { 'class': 'nb' }, [R.down > R.budget ? '悪いほうでも' : '悪いほうなら', money(R.down, false, '', landKey('下振れ')), '、']), h('span', { 'class': 'nb' }, [R.up < R.budget ? '良いほうでも' : '良いほうなら', money(R.up, false, '', landKey('上振れ')), '。'])]);
+  }
+  function renderSummary() {
+    var box = clear(byId('s0')), rows = arr(D.summary);
+    var gone = IS_HOLD ? arr(ST.rates) : [];              /* 足りない・合わない為替レート。全部を出す */
+    byId('sec-sum').hidden = !gone.length && (IS_HOLD || !rows.length);
+    if (gone.length) {
+      byId('h0x').textContent = '算定保留：足りない・合わないレートがある';
+      clear(byId('s0')).appendChild(h('p', { text: '着地も、予算との差も、金額を出していません。次の' + gone.length + '件を直すと計算できます。' }));
+      byId('s0').appendChild(h('ul', { 'class': 'notes' }, gone.map(function (x) { return h('li', { text: str(x.why) }); })));
+      return;
+    }
+    if (IS_HOLD || !rows.length) return;
+    setTag('tag0', IS_PROV);
+    box.appendChild(h('div', { 'class': 'sum3' }, rows.map(function (r) {
+      var line = function (list, cls) { return h('p', { 'class': cls }, arr(list).map(function (x, i, all) {
+        var next = all[i + 1], end = typeof next === 'string' && /^[。、]/.test(next) ? next.charAt(0) : '';
+        if (typeof x === 'string') return i && typeof all[i - 1] !== 'string' && /^[。、]/.test(x) ? x.slice(1) : x;
+        var b = String(x.basis), m = /^breakdown\.(\w+)\.(\w+)\.(.+)$/.exec(b);
+        return h('span', { 'class': 'nb' }, [money(x.value, x.signed === true, '', m ? rowBasis(m[1], m[2], m[3], null, x.value) : b), end]);
+      })); };
+      return h('div', null, [h('h3', { text: r.title }), line(r.big, 'key'), line(r.parts, null), r.key === 'short' ? rangeLine() : null]);
+    })));
+    var n = arr(D.decisions).length, go = h('button', { type: 'button', 'class': 'go', text: n ? '今月決めること（' + n + '件）へ' : '「今月決めること」へ' }), why = h('button', { type: 'button', 'class': 'go', text: '差の理由へ' });
+    go.addEventListener('click', function () { jump('h6x'); }); why.addEventListener('click', function () { jump('h4x'); });
+    box.appendChild(h('div', { 'class': 'sum-foot' }, [go, why, h('span', { 'class': 'small', text: '決まった型の文で、AIの文ではない。下線の数字を押すと、計算の根拠が出る。' + ROUND_NOTE + '。' })]));
+  }
+
+  /* ---- 今月の要点 ---- */
+  function renderPoints() {
+    var box = clear(byId('s-points')), P = IS_HOLD ? { label: '算定保留のため、要点は出していません' } : obj(D.points), ls = arr(P.lines);
+    byId('sec-points').hidden = !has(D, 'points');
+    byId('hpx').textContent = '今月の要点（' + str(META.close_label) + '・基本ケース）';
+    if (!has(D, 'points')) return;
+    if (ls.length) box.appendChild(h('ul', { 'class': 'points' }, ls.map(function (x) { return h('li', null, [str(x.text), ' '].concat(arr(x.cards).map(function (c, i) { return h('span', { 'class': 'nb' }, [i ? '・' : null, numb(str(c), cardBasis(str(c)), 'cardno')]); }))); })));
+    if (arr(P.hypotheses).length) {
+      box.appendChild(h('div', { 'class': 'hyp' }, [h('p', { 'class': 'b', text: '事実ではありません。確かめるための問いです' }), h('ul', null, arr(P.hypotheses).map(function (x) {
+        return h('li', null, [h('span', { 'class': 'b', text: '仮説（未確認）：' }), str(x.text), h('br'), 'もとの事実：' + str(x.fact), h('br'), '確かめる相手：' + str(x.ask) + '／資料：' + str(x.doc)]);
+      }))]));
+    }
+    box.appendChild(note(str(P.label) + '。' + (str(P.note) ? P.note + '。' : '') + (ls.length ? '小さい番号は、もとの事実カード。影響は、営業利益へのプラス・マイナスで書いている。' : '')));
+  }
+
+  /* ---- 3 指標 ---- */
+  /* 4つ目＝上がると悪い指標 */
+  var KPIS = [
+    ['sales', '売上高', 'money', false], ['gross', '売上総利益', 'money', false], ['op', '営業利益', 'money', false],
+    ['material_rate', '材料費率', 'pct', true], ['dso', '売掛金の回転日数', 'days', true]
+  ];
+  var kpiDigits = 1;
+  function kpiText(v, type, signed) {
+    var s;
+    if (type === 'money') { s = okuD(v, signed, kpiDigits); return s === null || s === 'ほぼ0' ? s : s + '億円'; }
+    s = fmt(v, 0, 1, signed);
+    if (s === null) return null;
+    return s + (type === 'pct' ? (signed ? 'ポイント' : '%') : '日');
+  }
+  function kpiCell(v, type, absent, label, basis) {
+    var s = kpiText(v, type, false);
+    return h('td', { 'data-l': label }, s === null ? absent : numb(s, basis));
+  }
+  /* 差：色は良し悪しに合わせ、「改善」「悪化」を添える。丸めて0なら色も言葉もなし */
+  function kpiDiff(v, type, upIsBad, absent, label, basis) {
+    var s = kpiText(v, type, true);
+    if (s === null) return h('td', { 'data-l': label, text: absent });
+    var sc = type === 'money' ? amountClass(v) : signClass(v, 0, 1);
+    if (!sc) return h('td', { 'data-l': label }, numb(s, basis));
+    var bad = (v > 0) === upIsBad;
+    return h('td', { 'data-l': label, 'class': bad ? 'bad' : 'good' }, [numb(s, basis), ' ', h('span', { 'class': 'word', text: bad ? '悪化' : '改善' })]);
+  }
+  function renderS3() {
+    var box = clear(byId('s3'));
+    setTag('tag3', PROV_LANDING);
+    var kp = obj(D.kpi), tb = h('tbody'), vals = [];
+    KPIS.forEach(function (k) { if (k[2] === 'money') vals.push(get(kp, k[0], 'actual'), get(kp, k[0], 'budget'), get(kp, k[0], 'prior'), drv('kpi_vs_budget', k[0]), drv('kpi_vs_prior', k[0])); });
+    kpiDigits = digitsOf(vals);
+    KPIS.forEach(function (k) {
+      var r = obj(kp[k[0]]), type = k[2];
+      var tr = h('tr', null, h('th', { scope: 'row', text: k[1] }));
+      if (IS_HOLD) {
+        for (var i = 0; i < 5; i++) tr.appendChild(h('td', { text: HOLD_TXT }));
+      } else {
+        var noBudget = num(r.budget) === null;
+        var kk = 'kpi.' + k[0] + '.', d1 = 'derived.kpi_vs_budget.' + k[0], d2 = 'derived.kpi_vs_prior.' + k[0];
+        tr.appendChild(kpiCell(r.actual, type, type === 'money' ? NA : '計算できない', '実績', kk + 'actual'));
+        tr.appendChild(kpiCell(r.budget, type, '予算なし', '予算', kk + 'budget'));
+        tr.appendChild(kpiCell(r.prior, type, NA, '前年', kk + 'prior'));
+        tr.appendChild(kpiDiff(drv('kpi_vs_budget', k[0]), type, k[3], noBudget ? '予算なし' : NA, '実績−予算', d1));
+        tr.appendChild(kpiDiff(drv('kpi_vs_prior', k[0]), type, k[3], NA, '実績−前年', d2));
+      }
+      tb.appendChild(tr);
+    });
+    box.appendChild(h('div', { 'class': 'tw', tabindex: '0', role: 'region', 'aria-label': '指標の表' }, h('table', { 'class': 'kpi stack five' }, [
+      h('thead', null, h('tr', null, ['指標', '実績', '予算', '前年', '差（実績−予算）', '差（実績−前年）'].map(function (t) { return h('th', { scope: 'col', text: t }); }))),
+      tb
+    ])));
+    box.appendChild(note(IS_HOLD ? '締めた月までの実績。' : '期間は' + str(get(D, 'periods', 'group', 'closed') || '締めた月まで') + '。金額は億円、材料費率は%（差はポイント）、回転日数は日。材料費率と回転日数は、上がると悪化。'));
+    if (!IS_HOLD && str(META.prior_note)) box.appendChild(note(META.prior_note + '。'));
+  }
+
+  /* ---- 4 差の理由 ---- */
+  function divRow(o) {
+    /* o: label, value, max, tagged, unsub, onClick, pressed, more */
+    var v = num(o.value);
+    var trk = h('div', { 'class': 'trk', 'aria-hidden': 'true' }, h('div', { 'class': 'zero' }));
+    if (v !== null && !o.unsub && o.max > 0 && amountClass(v)) {
+      var w = Math.abs(v) / o.max * 50;
+      trk.appendChild(h('div', { 'class': 'bar ' + (v < 0 ? 'neg' : 'pos'), style: (v < 0 ? 'right:50%' : 'left:50%') + ';width:' + w.toFixed(3) + '%' }));
+    }
+    var lb = h('span', { 'class': 'lb' }, [o.label + (o.more ? ' ›' : ''), o.tagged ? tag() : null, o.sub ? h('span', { 'class': 'sub', text: o.sub }) : null]);
+    var vl = h('span', { 'class': 'vl' }, o.unsub ? h('span', { text: UNSUB_TXT }) : money(v, true, '', o.basis, o.d));
+    var row = h(o.onClick ? 'button' : 'div', { 'class': 'brow', 'data-k': o.onClick && o.k ? o.k : null, type: o.onClick ? 'button' : null, 'aria-pressed': o.onClick && o.pressed !== undefined ? (o.pressed ? 'true' : 'false') : null }, [lb, trk]);
+    if (o.onClick) row.addEventListener('click', o.onClick);
+    return h('li', { 'class': 'bli' }, [row, vl]);
+  }
+  function maxAbs(vals) {
+    var m = 0;
+    vals.forEach(function (x) { x = num(x); if (x !== null) m = Math.max(m, Math.abs(x)); });
+    return m;
+  }
+  var factorButtons = {};
+  function renderS4() {
+    var box = clear(byId('s4'));
+    factorButtons = {};
+    if (IS_HOLD) { box.appendChild(holdBox()); return; }
+    if (!FACTORS.length) { box.appendChild(h('p', { 'class': 'hint', text: NA })); return; }
+    var left = h('div'), right = h('div', { 'class': 'pane', id: 's4-pane' });
+    left.appendChild(h('p', { 'class': 'small', text: '営業利益の実績と予算の差を、' + FACTORS.length + 'つに分けたもの。「›」の付いた行を押すと、会社別が出ます（狭い画面では下）。棒は、左がマイナス、右がプラス。ごく小さい額は、見える最小の長さで描く。' }));
+    var mx = maxAbs(FACTORS.filter(function (f) { return !factorUnsub(f); }).map(function (f) { return f.total; }));
+    var ul = h('ul');
+    var fd = digitsOf(FACTORS.map(function (f) { return factorUnsub(f) ? null : f.total; }));
+    FACTORS.forEach(function (f, i) {
+      var li = divRow({ d: fd,
+        label: factorLabel(f), value: f.total, max: mx, tagged: factorProv(f), unsub: factorUnsub(f), pressed: false, more: true, basis: 'factors[' + i + '].total',
+        onClick: function () { selectFactor(i, false); say(factorLabel(f) + 'の会社別を表示'); }
+      });
+      factorButtons[i] = li.firstChild;
+      ul.appendChild(li);
+    });
+    left.appendChild(ul);
+    if (FX && factorByKey('fx')) { left.appendChild(h('p', { 'class': 'small', id: 's4-fx' })); }
+    var gap = drv('kpi_vs_budget', 'op');
+    if (gap !== null) left.appendChild(h('p', { style: 'margin-top:10px;font-size:16px' }, ['営業利益の実績と予算の差　', money(gap, true, 'b', 'calc:op_gap')]));
+    var firm = obj(get(D, 'derived', 'op_by')), fk = Object.keys(firm), fg = digitsOf(fk.map(function (e) { return firm[e]; }));
+    if (fk.length) left.appendChild(h('p', { 'class': 'small' }, ['会社ごと：'].concat(fk.map(function (e, i) { return h('span', { 'class': 'nb' }, [entName(e) + ' ', money(firm[e], true, 'b', 'derived.op_by.' + e, fg), i < fk.length - 1 ? '、' : '']); }))));
+    left.appendChild(note(ROUND_NOTE + '。'));
+    box.appendChild(h('div', { 'class': 'two s4' }, [left, right]));
+    /* 開いたときは売価・値引（なければ先頭の要因）の会社別 */
+    var first = 0;
+    FACTORS.forEach(function (f, i) { if (str(f.key) === 'price' && first === 0) first = i; });
+    drill = { factor: first, company: null, customer: null };
+    markFactor(first);
+    renderPane(false);
+    renderS4Case();
+  }
+  /* 5章のうち、選んでいるケースで変わる文だけを描き直す（掘り下げの場所は動かさない）。 */
+  function renderS4Case() {
+    var e = byId('s4-fx');
+    if (!e || !FX) return;
+    clear(e);
+    ['為替は、締めた月の分（外部の取引だけ）。' + sel + 'ケースの着地に入れた為替（', money(FX.total[sel], true, '', 'fx_in.total.' + sel), '）とは別。'].forEach(function (x) { e.appendChild(typeof x === 'string' ? doc.createTextNode(x) : x); });
+  }
+  function markFactor(i) {
+    Object.keys(factorButtons).forEach(function (k) {
+      var on = String(k) === String(i), b = factorButtons[k];
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
+      b.parentNode.className = 'bli' + (on ? ' on' : '');
+    });
+  }
+  function selectFactor(i, focusPane) {
+    drill = { factor: i, company: null, customer: null };
+    markFactor(i);
+    renderPane(focusPane);
+    var pane = byId('s4-pane');
+    if (pane && pane.scrollIntoView && window.matchMedia && window.matchMedia('(max-width:1000px)').matches) pane.scrollIntoView({ block: 'nearest' });
+  }
+  function goto(level) {
+    var from = level <= 1 ? drill.company : drill.customer;
+    /* level 1＝会社別、2＝取引先別 */
+    if (level <= 1) { drill.company = null; drill.customer = null; }
+    if (level === 2) { drill.customer = null; }
+    renderPane(true);
+    var bs = byId('s4-pane').querySelectorAll('button[data-k]');
+    for (var i = 0; i < bs.length; i++) if (bs[i].getAttribute('data-k') === String(from)) bs[i].focus();
+  }
+  /* 会社の1段下の行：[会社, 記号, 名前, 差, 実績, 予算]。もう1段下：[会社, 記号, 下の記号, 差] */
+  function rowsOf(key, company) {
+    var b = get(D, 'breakdown', key);
+    if (b && typeof b === 'object') return arr(b.rows).filter(function (r) { return str(r[0]) === company; });
+    return key === 'price' && !has(D, 'breakdown') ? arr(get(D, 'drill', 'customer')).filter(function (r) { return str(r[0]) === company; }).map(function (r) { return [r[0], r[1], '取引先 ' + r[1], r[2], null, null]; }) : [];
+  }
+  function itemsOf(key, company, code) {
+    var b = get(D, 'breakdown', key), src = b && typeof b === 'object' ? b.products : (key === 'price' && !has(D, 'breakdown') ? get(D, 'drill', 'product') : []);
+    return arr(src).filter(function (r) { return str(r[0]) === company && str(r[1]) === code; });
+  }
+  function rebateRef(company) { return arr(get(D, 'breakdown', 'rebate_reference', 'rows')).filter(function (r) { return str(r[0]) === company; }); }
+  function itemName(key, code) { var n = get(D, 'breakdown', key, 'names', code); return n ? str(n) : (key === 'plant' ? code : '製品 ' + code); }
+  function closedText(e) { var p = firmPeriod(e); return p.closed ? p.closed + '（グループの第1〜' + closedN() + '期）' : str(get(D, 'periods', 'group', 'closed')); }
+  /* 内訳の1行の根拠。item があれば製品（工場は原価差異の種類） */
+  function rowBasis(key, e, code, item, value) {
+    var f = factorByKey(key), at = arr(DEALS.fields), name = (f ? factorLabel(f) : key) + '：' + entName(e), rows = rowsOf(key, e).filter(function (r) { return str(r[1]) === code; });
+    if (num(value) === null) return null;
+    var made = 'breakdown.' + key + '.' + e + '.' + code + (item === null || item === undefined ? '' : '.' + item);
+    if (has(BASIS, made)) return BASIS[made];
+    if ((key === 'price' || key === 'volume' || key === 'fx') && code !== 'REV_DED') {
+      var r = arr(item ? DEALS.product : DEALS.customer).filter(function (x) { return str(x[0]) === e && str(x[1]) === code && (!item || str(x[2]) === item); })[0];
+      if (!r) return null;
+      var v = function (k) { return r[(item ? 3 : 2) + at.indexOf(k)]; }, inp = function (n, k, s) { return { name: n, value: v(k), unit: '百万円', sign: s, ref: null }; };
+      var use = { price: [inp('実績の売上（予算レート）', 'sales_plan_rate', 1), inp('予算単価で見た売上（実績の数量×その月の予算単価）', 'at_plan_price', -1)],
+        volume: [inp('予算単価で見た売上（実績の数量×その月の予算単価）', 'at_plan_price', 1), inp('予算の1個あたり原価で見た原価', 'cost_at_plan', -1), inp('予算の売上', 'plan_sales', -1), inp('予算の標準原価', 'plan_cost', 1)],
+        fx: [inp('実績の売上（円）', 'sales', 1), inp('実績の売上（予算レート）', 'sales_plan_rate', -1), inp('実績の標準原価（円）', 'cost', -1), inp('実績の標準原価（予算レート）', 'cost_plan_rate', 1)] }[key];
+      var q = v('qty'), note2 = function () {          /* 描くたびに作り直し、「丸める前の額を見る」に合わせる */
+        return '数量は、実績' + unitText(q, '個') + '、予算' + unitText(v('plan_qty'), '個') + '。' + (key === 'price' && item && q ? '1個あたりの売価（予算レート）は、実績' + unitText(v('sales_plan_rate') / q * 1e6, '円') + '、予算' + unitText(v('at_plan_price') / q * 1e6, '円') + '（売れた月で重みを付けた平均）。' : '');
+      };
+      return { name: name + '・取引先 ' + code + (item ? '・製品 ' + item : ''), value: value, unit: '百万円', signed: true, kind: 'sum', how: str(get(D, 'breakdown', 'formulas', key)),
+        inputs: use, period: closedText(e), source: '売上の明細（parts.json の pvm。会社×取引先×製品×月）', note: note2 };
+    }
+    var a = rows[0];
+    if (!a) return null;
+    return { name: name + '・' + str(a[2]), value: value, unit: '百万円', signed: true, kind: 'sum', how: '費用と値引は、マイナスの額で書く。',
+      inputs: [{ name: '実績', value: a[4], unit: '百万円', sign: 1, ref: null }, { name: '予算', value: a[5], unit: '百万円', sign: -1, ref: null }],
+      period: closedText(e), source: '損益の表（parts.json の pl）', note: e === 'ADJ' ? '連結の額から、4社の合計を引いた残り。' : null };
+  }
+  var NO_MORE = 'この先の内訳はデータにない。';
+  function renderPane(focusHead) {
+    var pane = byId('s4-pane');
+    if (!pane) return;
+    clear(pane);
+    if (drill.factor === null || !FACTORS[drill.factor]) return;
+    var f = FACTORS[drill.factor], key = str(f.key), fl = factorLabel(f), e = drill.company, code = drill.customer, unit = str(get(D, 'breakdown', key, 'unit') || '取引先');
+    var level = code !== null ? 3 : (e !== null ? 2 : 1), row = level === 3 ? rowsOf(key, e).filter(function (r) { return str(r[1]) === code; })[0] : null;
+    var below = key === 'price' && code !== 'REV_DED' ? '売価（値引・リベートを除く）' : fl, rowName = row ? str(row[2]) : '';
+    var names = ['', fl, e !== null ? entName(e) : '', rowName], nav = null;
+    /* 戻る道（会社別より下にいるときだけ。要因は左の一覧でいつでも選べる） */
+    if (level > 1) {
+      nav = h('nav', { 'class': 'crumbs', 'aria-label': '内訳の位置と戻る道' });
+      var back = h('button', { type: 'button', text: '一つ戻る' });
+      back.addEventListener('click', function () { goto(level - 1); });
+      nav.appendChild(back);
+      for (var i = 1; i <= level; i++) {
+        if (i > 1) nav.appendChild(h('span', { 'aria-hidden': 'true', text: '›' }));
+        if (i < level) {
+          (function (lv) {
+            var b = h('button', { type: 'button', text: names[lv] });
+            b.addEventListener('click', function () { goto(lv); });
+            nav.appendChild(b);
+          })(i);
+        } else {
+          nav.appendChild(h('span', { 'class': 'cur', 'aria-current': 'location', text: names[i] }));
+        }
+      }
+    }
+    var third = key === 'plant' ? '種類別' : '製品別';
+    var title = level === 1 ? fl + '：会社別' : (level === 2 ? fl + '：' + entName(e) + 'の' + unit + '別' : (code === 'REV_DED' ? entName(e) + 'の値引・リベート' : below + '：' + entName(e) + '・' + rowName + 'の' + third));
+    var head = h('h3', { tabindex: '-1' }, [title, factorProv(f) ? tag() : null]);
+    pane.appendChild(head);
+    if (nav) pane.appendChild(nav);
+    /* 会社を選んだ後は、どの段でも現地の期間を出す */
+    var P = e !== null ? firmPeriod(e) : {};
+    if (P.closed) pane.appendChild(h('p', { 'class': 'period' }, [h('span', { 'class': 'b', text: level === 3 && code === 'REV_DED' ? '当期の予算差は' + P.closed + '分' : 'ここの数字は' + P.closed + 'の実績と予算の差' }), '。過ぎたが、まだ締めていない月：' + P.passed + '。これからの月：' + P.future + '。']));
+    else if (e !== null) pane.appendChild(h('p', { 'class': 'period', text: '期間：' + str(get(D, 'periods', 'group', 'closed')) }));
+    var ul = h('ul');
+    if (factorUnsub(f)) {
+      pane.appendChild(h('p', { 'class': 'hint b', text: UNSUB_TXT }));
+    } else if (level === 1) {
+      var by = obj(f.by), keys = Object.keys(ENT).filter(function (k) { return has(by, k); });
+      if (has(by, 'ADJ')) keys.push('ADJ');
+      Object.keys(by).forEach(function (k) { if (keys.indexOf(k) < 0) keys.push(k); });
+      var mx = Math.max(maxAbs(keys.map(function (k) { return by[k]; })), maxAbs(FACTORS.filter(function (x) { return !factorUnsub(x); }).map(function (x) { return x.total; })));
+      var once = key === 'plant' ? obj(get(D, 'once', 'by')) : {}, any = false, stop = false;
+      var kd = digitsOf(keys.map(function (k) { return by[k]; }));
+      keys.forEach(function (k) {
+        var canDown = rowsOf(key, k).length > 0;
+        any = any || canDown; stop = stop || !canDown;
+        ul.appendChild(divRow({ d: kd, label: entName(k), sub: firmPeriod(k).closed || null, value: by[k], max: mx, k: k, more: canDown, basis: 'factors[' + drill.factor + '].by.' + k, onClick: canDown ? function () { drill.company = k; drill.customer = null; renderPane(true); } : null }));
+      });
+      if (!keys.length) pane.appendChild(h('p', { 'class': 'hint', text: NA }));
+      pane.appendChild(ul);
+      if (maxAbs(Object.keys(once).map(function (k) { return once[k]; })) > 0) {
+        pane.appendChild(h('p', { 'class': 'note' }, ['このうち、一度だけの費用（標準原価の改定）は合計 ', money(get(D, 'once', 'total'), true, '', 'once.total'), 'を含む。7章②の会社別は、これを除いた額なので違う。会社ごとの額は、会社を選び「そのほかの原価差異」に進むと出る。']));
+      }
+      var only = key === 'price' ? obj(get(D, 'derived', 'price_only')) : {};
+      var od = digitsOf(Object.keys(only).map(function (k) { return only[k]; }));
+      if (Object.keys(only).length) pane.appendChild(h('p', { 'class': 'note' }, ['このうち、売価（値引・リベートを除く）は合計 ', money(D.derived.price_only_total, true, '', 'derived.price_only_total'), '：'].concat(Object.keys(only).map(function (k, i) { return h('span', { 'class': 'nb' }, [entName(k) + ' ', money(only[k], true, '', 'derived.price_only.' + k, od), i < Object.keys(only).length - 1 ? '、' : '']); }))));
+      if (key === 'price' && META.rebate_planned === false && num(get(D, 'derived', 'rebate_total')) !== null) pane.appendChild(h('p', { 'class': 'note' }, ['値引・リベートは予算に入っていない（予算の漏れ）ため、実績の ', money(D.derived.rebate_total, true, '', 'derived.rebate_total'), ' が全額、差に出ている。']));
+      pane.appendChild(note('棒の縮尺と描く幅は、7つの要因の図と同じ。'));
+      if (any) pane.appendChild(note('「›」の付いた会社を押すと、' + unit + '別に下ります。' + (stop ? '付いていない行は、' + NO_MORE : '')));
+      else pane.appendChild(note(NO_MORE + (key === 'other' ? '勘定ごとの計算は、金額を押すと出ます。' : '')));
+    } else if (level === 2) {
+      var rows = rowsOf(key, e), mx2 = maxAbs(rows.map(function (r) { return r[3]; })), deeper = false, ends = false, rd = digitsOf(rows.map(function (r) { return r[3]; }));
+      rows.forEach(function (r) {
+        var cu = str(r[1]), canDown = itemsOf(key, e, cu).length > 0 || (cu === 'REV_DED' && rebateRef(e).length > 0);
+        deeper = deeper || canDown; ends = ends || !canDown;
+        ul.appendChild(divRow({ d: rd, label: str(r[2]), value: r[3], max: mx2, k: cu, more: canDown, basis: rowBasis(key, e, cu, null, r[3]), onClick: canDown ? function () { drill.customer = cu; renderPane(true); } : null }));
+      });
+      pane.appendChild(h('p', { 'class': 'small' }, [entName(e) + 'の' + fl + '　', money(get(f, 'by', e), true, 'b', 'factors[' + drill.factor + '].by.' + e), sameSum(get(f, 'by', e), rows)]));
+      pane.appendChild(ul);
+      if (key === 'price') pane.appendChild(note('取引先の行は、値引・リベートを除く。'));
+      if (key === 'material') pane.appendChild(note('購入価格の差のうち、この期間の費用に入った分だけ。'));
+      if (key === 'plant' && e !== 'ADJ') pane.appendChild(note('人件費・償却費・経費・配賦が、使った額の差。' + (str(get(D, 'breakdown', 'plant', 'note')) ? '固定費の回収の差は、' + str(get(D, 'breakdown', 'plant', 'note')).replace(/^固定費の回収の差[はが：＝]+、?/, '').replace(/。?$/, '。') : '') + '着地では「そのほかの差」に含め、この先の生産量による変化は個別に予測していない。'));
+      pane.appendChild(note((deeper ? '「›」の付いた行を押すと、その先に下ります。' + (ends ? '付いていない行は、' + NO_MORE : '') : NO_MORE) + '棒の長さは、この一覧の中での比較。'));
+    } else if (code === 'REV_DED') {
+      var ref = rebateRef(e), yr = str(get(D, 'breakdown', 'rebate_reference', 'year'));
+      pane.appendChild(h('p', { style: 'font-size:16px' }, ['当期の、予算との差　', row ? money(row[3], true, 'b', rowBasis(key, e, code, null, row[3])) : NA]));
+      pane.appendChild(note('当期の分を取引先に分けた数字は、データにない。'));
+      pane.appendChild(h('p', { 'class': 'sub-h', text: '参考：終わった' + yr + '年度の、年間の合計（取引先別）' }));
+      var fdg = digitsOf(ref.map(function (r) { return r[2]; }));
+      ref.forEach(function (r) { ul.appendChild(divRow({ d: fdg, label: '取引先 ' + str(r[1]), value: r[2], max: maxAbs(ref.map(function (x) { return x[2]; })) })); });
+      pane.appendChild(ul);
+      pane.appendChild(note('期間が違うので、上の差とは合わない。取引先にほぼ同じ額で割り振った数字で、原因を示すものではない。' + NO_MORE));
+    } else {
+      var prs = itemsOf(key, e, code), mx3 = maxAbs(prs.map(function (r) { return r[3]; }));
+      var pd = digitsOf(prs.map(function (r) { return r[3]; }));
+      prs.forEach(function (r) { ul.appendChild(divRow({ d: pd, label: itemName(key, str(r[2])), value: r[3], max: mx3, basis: rowBasis(key, e, code, str(r[2]), r[3]) })); });
+      pane.appendChild(h('p', { 'class': 'small' }, [rowName + ' の' + below + '　', money(row ? row[3] : null, true, 'b', row ? rowBasis(key, e, code, null, row[3]) : null), sameSum(row ? row[3] : null, prs)]));
+      pane.appendChild(ul);
+      pane.appendChild(note(NO_MORE + '棒の長さは、この一覧の中での比較。'));
+    }
+    if (focusHead) head.focus();
+  }
+
+  /* ---- 5 なぜ見通しが違うか ---- */
+  var TC = [['actualize', '締めた月を実績に置き換える'], ['carry', '未達の続き方の違い'], ['once', '一度だけの費用を続けない'], ['volume', '計算方法の違い：数量'], ['price', '同：単価'], ['rebate', '同：リベート'], ['fx', '為替']];
+  var PV = [['volume', '数量'], ['price', '売価'], ['rebate', '値引等'], ['varcost', '変動費'], ['fx', '為替'], ['other', 'その他'], ['total', '合計']];
+  function closeName(k) { var n = closedN(); return n ? '（' + ((n + k + 2) % 12 + 1) + '月締め）' : ''; }
+  function flowCells(items) {
+    var ld = digitsOf(items.map(function (it) { return it[1]; })), f = h('div', { 'class': 'flow' }), fb = h('div', { 'class': 'flowbox' }, f);
+    items.forEach(function (it, i) {
+      if (i) f.appendChild(h('span', { 'class': 'arw', 'aria-hidden': 'true', text: '→' }));
+      f.appendChild(h('div', { 'class': 'cell' }, [h('span', { 'class': 'k' }, [it[0], it[3] ? tag() : null]), h('span', { 'class': 'v' }, money(it[1], it[2], '', it[4], ld))]));
+    });
+    return fb;
+  }
+  function renderS5() {
+    var box = clear(byId('s5'));
+    if (IS_HOLD) { box.appendChild(holdBox()); return; }
+    var left = h('div'), right = h('div', { style: 'min-width:0' });
+    var tc = get(D, 'bridge', 'to_common');
+    left.appendChild(h('p', { 'class': 'sub-h', style: 'margin-top:0', text: '公式フォーキャストからランニングアウトルックまで' }));
+    if (!tc || typeof tc !== 'object') {
+      left.appendChild(h('p', { 'class': 'hint', text: str(META.official_note) ? META.official_note : '公式フォーキャストとの橋は、' + NA }));
+    } else {
+      var steps = [{ label: officialName(), value: tc.official, kind: 'level', tagged: PROV_OFFICIAL, basis: 'bridge.official.official' }], known = { official: 1, landing: 1 };
+      TC.forEach(function (x) { known[x[0]] = 1; if (has(tc, x[0])) steps.push({ label: x[1], sub: x[0] === 'price' || x[0] === 'rebate' ? null : { actualize: '締めた月の、最新の実績 − ' + officialShort(), carry: '月平均で' + pct(get(D, 'assumptions', BASE, 'carry')) + '続くとした見込み − ' + officialShort(), once: '残りの月に続けない分を戻す' + closeName(0), fx: '着地に入れた全額。公式フォーキャストの中の為替の分は、分けていない' }[x[0]] || '共通の式 − 月平均で' + pct(get(D, 'assumptions', BASE, 'carry')) + '続くとした見込み', value: tc[x[0]], kind: 'delta', basis: 'bridge.to_common.' + x[0] }); });
+      var restGap = num(tc.landing) - num(tc.official); TC.forEach(function (x) { restGap -= num(tc[x[0]]) || 0; });
+      if (Math.abs(restGap) >= 0.5) steps.push({ label: '説明できていない差', value: restGap, kind: 'delta' });
+      Object.keys(tc).forEach(function (k) { if (!known[k]) steps.push({ label: k, value: tc[k], kind: 'delta' }); });
+      steps.push({ label: 'ランニングアウトルック', sub: closeName(0).replace(/[（）]/g, '') + 'の実績から', value: tc.landing, kind: 'level', tagged: PROV_LANDING, basis: landKey(BASE) });
+      left.appendChild(h('p', { style: 'font-size:16px;margin-bottom:4px' }, ['差の合計　', money(get(D, 'derived', 'official_gap'), true, 'b', 'derived.official_gap'), '（ランニングアウトルック − 公式フォーキャスト）']));
+      var run = tc.official, low = run;
+      TC.forEach(function (x) { run += num(tc[x[0]]) || 0; low = Math.min(low, run); });
+      var unit = SHIFT ? 1000 : 10, left0 = low > unit ? Math.floor(low / unit - 0.2) * unit : 0;
+      left.appendChild(waterfall(steps, left0));
+      if (left0) left.appendChild(note('棒の左端は0ではなく' + oku(left0, false).replace('.0', '') + '億円。差を見やすくするため。'));
+      if (sel !== BASE) left.appendChild(h('p', { style: 'font-size:16px;margin-top:8px' }, [h('span', { 'class': 'b', text: sel + 'ケース' }), '：選んだケースとの差（基本から）', money(drv('landing_vs_base', sel), true, 'b', 'derived.landing_vs_base.' + sel), ' → 着地', money(landingOf(sel), false, 'b', landKey(sel)), '、公式フォーキャストとの差', money(drv('landing_vs_official', sel), true, 'b', 'derived.landing_vs_official.' + sel), PROV_LANDING ? tag() : null]));
+    }
+    var of = get(D, 'bridge', 'official');
+    if (of && typeof of === 'object') {
+      left.appendChild(h('p', { 'class': 'sub-h', text: '参考：予算から公式フォーキャストまで（公式フォーキャストを作ったときの数字）' }));
+      left.appendChild(flowCells([['年間予算', of.budget, false, false, 'bridge.budget.budget'], [officialShort() + '・' + halfName(false) + 'の差', of.closed, true, false, 'bridge.official.closed'], [officialShort() + '・' + halfName(true) + 'の差', of.rest, true, false, 'bridge.official.rest'], [officialShort() + 'の見通し', of.official, false, PROV_OFFICIAL, 'bridge.official.official']]));
+    }
+    if (of && typeof of === 'object' && num(get(D, 'bridge', 'budget', BASE, 'gap')) !== null) left.appendChild(h('p', { 'class': 'note' }, ['差は、公式フォーキャスト − 予算。' + halfName(false) + 'の差は、最新の実績では', money(D.bridge.budget[BASE].gap, true, '', 'bridge.budget.gap'), '。違いは、上の橋の「締めた月を実績に置き換える」。']));
+    if ((tc && typeof tc === 'object') || (of && typeof of === 'object')) left.appendChild(note(ROUND_NOTE + '。'));
+
+    var pc = get(D, 'previous', 'common'), pn = get(D, 'previous', 'now'), cl, rs;
+    right.appendChild(h('p', { 'class': 'sub-h', style: 'margin-top:0' }, ['前回からの差', PROV_LANDING ? tag() : null]));
+    if ((!pc || typeof pc !== 'object') && (!pn || typeof pn !== 'object')) {
+      right.appendChild(h('p', { 'class': 'hint', text: '前回の試算は、' + NA }));
+    } else {
+      pc = obj(pc); pn = obj(pn);
+      var tot = function (x) { return (x && typeof x === 'object') ? x.total : x; };
+      var c0 = '前回' + closeName(-1), c1 = '今回' + closeName(0);
+      /* 表の見出しは、語の途中で折らない。折るのは「（」の前と、「今回」の後だけ */
+      var words = function (t) { return (/^今回締めた月$/.test(t) ? ['今回', '締めた月'] : t.split(/(?=（)/)).map(nb); };
+      var mk = function (name, o, k) {
+        var t = k === 'common' ? '.total' : '', q = 'previous.' + k + '.';
+        return h('tr', null, [h('th', { scope: 'row' }, name), cellM(o.before, false, c0, q + 'before'), cellM(o.after, false, c1, q + 'after'), cellM(k === 'common' ? get(D, 'derived', 'landing_vs_previous') : sub(o.after, o.before), true, '差（今回−前回）', k === 'common' ? 'derived.landing_vs_previous' : 'calc:previous_now_gap'), cellM(tot(o.closed), true, '今回締めた月', q + 'closed' + t), cellM(tot(o.rest), true, '残りの月', q + 'rest' + t)]);
+      };
+      right.appendChild(h('div', { 'class': 'tw', tabindex: '0', role: 'region', 'aria-label': '前回からの差の表' }, h('table', { 'class': 'tight stack five' }, [
+        h('thead', null, h('tr', null, ['式', c0, c1, '差（今回−前回）', '今回締めた月', '残りの月'].map(function (t) { return h('th', { scope: 'col' }, words(t)); }))),
+        h('tbody', null, [mk('共通の式', pc, 'common'), mk(['参考：', nb('今の式（' + pct(get(D, 'keep', 'now_rate')) + '）')], pn, 'now')])
+      ])));
+      cl = pc.closed; rs = pc.rest;
+      if ((cl && typeof cl === 'object') || (rs && typeof rs === 'object')) {
+        cl = obj(cl); rs = obj(rs);
+        var cols = PV.filter(function (x) { return has(cl, x[0]) || has(rs, x[0]); });
+        var mk2 = function (name, o, k) { return h('tr', null, [h('th', { scope: 'row' }, words(name))].concat(cols.map(function (x) { return cellM(o[x[0]], true, x[1], 'previous.common.' + k + '.' + x[0]); }))); };
+        right.appendChild(h('div', { 'class': 'tw', tabindex: '0', role: 'region', 'aria-label': '共通の式の差の内訳の表', style: 'margin-top:14px' }, h('table', { 'class': 'tight stack split' }, [
+          h('caption', { text: '共通の式の差の内訳' }),
+          h('thead', null, h('tr', null, [h('th', { scope: 'col', text: '区分' })].concat(cols.map(function (x) { return h('th', { scope: 'col' }, nb(x[1])); })))),
+          h('tbody', null, [mk2('今回締めた月', cl, 'closed'), mk2('残りの月', rs, 'rest')])
+        ])));
+      }
+      right.appendChild(note('2つの表とも、億円の小数3桁。「今回締めた月」は、前回のあとに新しく締めた月。「値引等」は、値引・リベート。「その他」は、その他・未説明の分（固定費・原価' + (has(obj(rs), 'fx') ? '' : '・為替') + '・連結調整）。'));
+    }
+    box.appendChild(h('div', { 'class': 'two' }, [left, h('div', { 'class': 'pane' }, right)]));
+  }
+  /* 前回からの差の表。どのセルも、億円の小数3桁 */
+  function cellM(v, signed, label, basis) {
+    var s = okuD(v, signed, 3);
+    return h('td', { 'class': signed ? amountClass(v).trim() : null, 'data-l': label }, s === null ? NA : numb(s, basis));
+  }
+
+  /* ---- 6 今月決めること ---- */
+  function owner() {
+    return h('p', { 'class': 'own' }, [h('span', null, ['担当：', h('span', { 'class': 'b', text: '未定' })]), h('span', null, ['期限：', h('span', { 'class': 'b', text: '未定' })]), h('span', null, ['状態：', h('span', { 'class': 'b', text: '案' })])]);
+  }
+  function factorAmount(key) {
+    var f = factorByKey(key);
+    if (IS_HOLD) return h('span', { 'class': 'b', text: HOLD_TXT });
+    if (!f) return h('span', { text: NA });
+    if (factorUnsub(f)) return h('span', null, [h('span', { 'class': 'b', text: UNSUB_TXT }), factorProv(f) ? tag() : null]);
+    return h('span', null, [money(f.total, true, 'b', facKey(key) + '.total'), '（実績−予算）', factorProv(f) ? tag() : null]);
+  }
+  /* 再交渉のあと、公式フォーキャストまであといくらか */
+  function officialLeft() {
+    var o = obj(get(D, 'derived', 'official_short')), a = num(o.effect), z = num(o.full);
+    if (a === null || z === null) return null;
+    var say1 = function (v, k) { return Math.abs(v) < 0.5 ? ['ほぼ届く'] : [money(Math.abs(v), false, 'b', 'derived.official_short.' + k), v > 0 ? '不足' : '上回る']; };
+    return h('p', { style: 'font-size:16px' }, ['公式フォーキャストには、試算どおりで '].concat(say1(a, 'effect'), '、100%取り戻して ', say1(z, 'full'), '。'));
+  }
+  /* 試算と着地に使った、値引・リベートの率（各社の実績の平均） */
+  function rebateText() {
+    var r = {}; arr(get(D, 'talks', 'parts')).forEach(function (x) { if (num(x[3]) !== null) r[str(x[0])] = x[3]; });
+    var v = Object.keys(r).map(function (e) { return fmt(r[e] * 100, 0, 1, false); }), one = v.every(function (x) { return x === v[0]; });
+    return v.length ? '値引・リベートは、各社の実績の平均（' + (one ? '約' + v[0] + '%' : Object.keys(r).map(function (e, i) { return entName(e) + v[i] + '%'; }).join('、')) + '）で推計。取引先別の契約の率は未確認。' : '';
+  }
+  function renderS6() {
+    var box = clear(byId('s6'));
+    var T = obj(D.talks), tcase = (typeof T.case === 'string' && T.case) ? T.case : BASE;
+    var cm = closeMonthLabel();
+    /* ① */
+    var c1 = h('div', { 'class': 'card' });
+    var tops = arr(get(D, 'derived', 'top_factors')), isTop = tops.length === 1 && FACTORS[tops[0]] && str(FACTORS[tops[0]].key) === 'price' && !FACTORS.some(factorUnsub);
+    c1.appendChild(h('h3', { text: '① 価格の再交渉' + (isTop ? '（最大の要因への手）' : '') }));
+    c1.appendChild(owner());
+    c1.appendChild(h('p', { 'class': 'what', text: '売価が下がった取引先と、再交渉に入るかを決める。' }));
+    var trial = h('div', { 'class': 'trial' });
+    trial.appendChild(h('h3', null, [(cm ? cm + '・' : '') + tcase + 'ケースの試算（未合意）', PROV_LANDING ? tag() : null]));
+    trial.appendChild(h('div', { id: 's6-case' }));
+    if (IS_HOLD) {
+      trial.appendChild(holdBox());
+    } else {
+      var grid = h('div', { 'class': 'trial-grid' });
+      var sm = num(T.start_month), hb = obj(get(D, 'derived', 'talks_base')), rate = pct(num(T.recover) === null ? 0.3 : T.recover);
+      var pre = ['前提：全取引先と合意（仮定）。' + (sm === null ? '' : closedN() < 9 ? '4社とも現地' + sm + '月から効く（日本・米国は' + (12 - closedN()) + 'か月、中国・メキシコは' + str(get(D, 'periods', 'by', '3000', 'passed')) + 'を除く' + (9 - closedN()) + 'か月）。'
+        : '日本・米国は現地' + sm + '月から効く（' + (12 - closedN()) + 'か月）。中国・メキシコは、残りの月がもう過ぎたので、対象の月がない。') + 'これから交渉できる期間の売価不足 ', money(hb.short, false, 'b', 'derived.talks_base.short', 2), ' × ' + rate + ' − 値引・リベート ', money(hb.cut, false, 'b', 'derived.talks_base.cut', 2), ' ＝ 効果 ', money(T.effect, false, 'b', 'talks.effect', 2), '。'].concat(num(T.effect_outlook) === null ? [] : ['予算のレートで計算（見通しのレートなら ', money(T.effect_outlook, false, '', 'talks.effect_outlook', 2), '）。']);
+      if (num(T.late) !== null) pre = pre.concat(['日本・米国の開始が' + T.late_month + '月に遅れると、効果は', money(T.late, true, '', 'talks.late'), 'に減る。']);
+      trial.appendChild(h('p', { style: 'font-size:16px;margin-top:4px' }, pre));
+      if (rebateText()) trial.appendChild(h('p', { 'class': 'small', text: rebateText() }));
+      var full = num(T.full), need = sub(T.short_after, 0), lim = null;
+      if (full !== null && need !== null && num(T.effect) !== null) lim = ['これから交渉できる期間の売価不足を100%取り戻しても', money(full, true, '', 'talks.full'), (full < need + T.effect ? 'で、予算に届かない。' : '。')];
+      grid.appendChild(h('div', null, [
+        flowCells([['着地', T.landing_before, false, false, landKey(BASE)], ['効果（未合意）', T.effect, true, false, 'talks.effect'], ['試算どおりの着地', T.landing_after, false, false, 'talks.landing_after'], ['予算までの不足', T.short_after, false, false, 'talks.short_after']]),
+        lim ? h('p', { 'class': 'b', style: 'font-size:16px;margin-top:8px' }, lim.concat(num(T.short_after) !== null && T.short_after >= 0.5 ? '残る分への打ち手はまだない。' : [])) : null,
+        officialLeft()
+      ]));
+      var rows = arr(T.by_customer).filter(function (r) { return Array.isArray(r) && num(r[2]) !== null; }).slice();
+      rows = arr(get(D, 'derived', 'talks_top')).map(function (i) { return [T.by_customer[i], i]; }).filter(function (x) { return Array.isArray(x[0]); });
+      var ul = h('ul', { 'class': 'cust' }), cd = digitsOf(rows.map(function (x) { return x[0][2]; }).concat(get(D, 'derived', 'talks_rest', 'effect')));
+      rows.forEach(function (x) { var r = x[0]; ul.appendChild(h('li', null, [h('span', null, [h('span', { 'class': 'nb', text: '取引先 ' + str(r[1]) }), h('span', { 'class': 'nb', text: '（' + entName(r[0]) + '）' })]), money(r[2], true, 'b', 'talks.by_customer[' + x[1] + '][2]', cd)])); });
+      grid.appendChild(h('div', null, [h('p', { 'class': 'small', text: rows.length ? '効果の大きい取引先（上位' + rows.length + 'つ）' : '効果の大きい取引先' }), rows.length ? ul : h('p', { 'class': 'hint', text: NA }),
+        num(get(D, 'derived', 'talks_rest', 'count')) ? h('p', { style: 'font-size:16px;margin-top:6px' }, ['そのほか' + D.derived.talks_rest.count + '件 ', money(D.derived.talks_rest.effect, true, 'b', 'derived.talks_rest.effect', cd), '　全' + D.derived.talks_count + '件の合計 ', money(T.effect, true, 'b', 'talks.effect', cd)]) : null]));
+      trial.appendChild(grid);
+    }
+    c1.appendChild(trial);
+    /* ② ③ */
+    function byText(key) {
+      var f = factorByKey(key), src = f && !factorUnsub(f) && !IS_HOLD ? obj(f.by) : {}, on = key === 'plant' ? obj(get(D, 'once', 'by')) : {}, by = {};
+      Object.keys(src).forEach(function (k) { by[k] = num(src[k]) === null ? null : src[k] - (num(on[k]) || 0); });
+      var ks = Object.keys(by).filter(function (k) { return k !== 'ADJ' && num(by[k]) !== null; }).sort(function (a, b) { return by[a] - by[b]; });
+      var fk = facKey(key), bdg = digitsOf(ks.map(function (k) { return by[k]; }).concat(num(src.ADJ)));
+      return ks.length ? ks.map(function (k, i) {
+        var whole = basisOf(fk + '.by.' + k), one = num(on[k]) || 0;
+        var b = whole && one ? { name: whole.name + 'のうち、続くおそれのある分', value: by[k], unit: '百万円', signed: true, kind: 'sum', inputs: [{ name: '工場の費用の差', value: src[k], unit: '百万円', sign: 1, ref: fk + '.by.' + k }, { name: '一度だけの費用', value: one, unit: '百万円', sign: -1, ref: null }], period: whole.period, source: whole.source } : whole;
+        return h('span', { 'class': 'nb' }, [entName(k) + ' ', numb(okuD(by[k], true, bdg) + '億円', b), i < ks.length - 1 ? '、' : '']);
+      }).concat(amountClass(src.ADJ) ? ['（連結調整 ', numb(okuD(src.ADJ, true, bdg) + '億円', fk + '.by.ADJ'), ' を除く）'] : []) : null;
+    }
+    function card(title, what, key, check, extra) {
+      return h('div', { 'class': 'card' }, [
+        h('h3', { text: title }), owner(), h('p', { 'class': 'what', text: what }),
+        h('dl', { 'class': 'kv' }, [h('dt', { text: '差の額' }), h('dd', null, factorAmount(key))].concat(extra || [], byText(key) ? [h('dt', { text: extra ? '会社別（一度だけを除く）' : '会社別' }), h('dd', null, [].concat(byText(key), extra ? h('span', { 'class': 'small', style: 'display:block', text: '5章の会社別は、一度だけの費用を含むので違う。' }) : []))] : [], [h('dt', { text: '確かめること' }), h('dd', { text: check })]))
+      ]);
+    }
+    var pf = factorByKey('plant'), on = num(get(D, 'once', 'total')), ex = null;
+    if (!IS_HOLD && pf && !factorUnsub(pf) && num(pf.total) !== null && on !== null && amountClass(on)) {
+      ex = [h('dt', { text: 'うち一度だけ' }), h('dd', null, [money(on, true, 'b', 'once.total'), '（標準原価の改定）']), h('dt', { text: '一度だけを除いた額' }), h('dd', null, [money(pf.total - on, true, 'b', 'calc:plant_rest'), '（続くおそれのある分）'])];
+    }
+    var c2 = card('② 工場の費用', '予算との差が出ている工場の費用に、手を打つかどうかを決める。', 'plant', ex ? '続くおそれのある分は、人件費・経費・固定費の回収の差のどれか。来月も続くか。' : '差が一度きりか、続くものか。どの費用か。', ex);
+    var c3 = card('③ 材料の値上がり', '材料の値上がり分を、売価に反映する話を始めるかどうかを決める。', 'material', 'どの材料の差か。売価に反映できる契約か。');
+    var dec = Array.isArray(D.decisions) ? D.decisions.map(function (x) { return str(x.title); }) : null;
+    var show = dec === null || IS_HOLD ? [c1, c2, c3] : [[c1, '価格の再交渉'], [c2, '工場の費用'], [c3, '材料の値上がり']].filter(function (x) { return dec.indexOf(x[1]) >= 0; }).map(function (x) { return x[0]; });
+    var first = str(get(D, 'derived', 'first'));
+    if (show.length && first && !IS_HOLD) box.appendChild(h('p', { 'class': 'b', style: 'margin-bottom:8px' }, first));
+    if (show.length) { box.appendChild(h('div', { 'class': 'dec' }, show)); if (!IS_HOLD) box.appendChild(note((show.length > 1 ? '②③の差は、' + str(get(D, 'periods', 'group', 'closed') || '締めた月の累計') + 'の実績と予算の差。' : '') + ROUND_NOTE + '。')); }
+    else box.appendChild(h('p', { 'class': 'hint', text: '今月、新しく決める案件はありません' }));
+    renderS6Case();
+  }
+  function renderS6Case() {
+    var e = byId('s6-case');
+    if (!e) return;
+    clear(e);
+    if (sel !== BASE) e.appendChild(h('p', { 'class': 'b', style: 'font-size:16px', text: '選んでいるケースとは別の計算です' }));
+  }
+
+/*登録[*/  /* ---- 打ち手の登録（計算は deals.js、画面は deals_ui.js） ---- */
+  var dealsApi = null, dealsNote = null;
+  function renderDeals() {
+    var root = byId('s6-deals');
+    if (IS_HOLD || !D.deals_input || typeof DealsUI === 'undefined' || typeof Deals === 'undefined') return;
+    var card = h('div', { 'class': 'card' }), inner = h('div');
+    dealsNote = h('p', { 'class': 'note' });
+    if (PROV_LANDING) card.appendChild(h('p', { 'class': 'b', style: 'font-size:16px' }, [tag(), ' この欄の着地も、足りないデータがあるため「仮」です。']));
+    card.appendChild(inner); card.appendChild(dealsNote);
+    clear(root).appendChild(card);
+    dealsApi = DealsUI.mount({ root: inner, data: D, Deals: Deals, getCase: function () { return sel; }, onChange: function (r, headline) {
+      /* 登録が1件でもあれば、画面の上に、登録を入れた着地の帯を出す（文は deals_ui.js が作る） */
+      var band = clear(byId('deals-band'));
+      if (headline) band.appendChild(h('div', { 'class': 'card', role: 'status', 'data-t': 'deals-band', style: 'margin-top:10px;background:var(--panel)' }, [h('p', { 'class': 'b', style: 'font-size:16px' }, PROV_LANDING ? [tag(), ' ' + headline] : headline)]));
+      dealsNote.textContent = r && arr(r.deals).length ? '会議資料（PowerPoint・Excel）は、登録前の基本ケースのまま（資料の番号 ' + str(META.number) + '）。' : '';
+    } });
+  }
+
+/*]登録*/  /* 製品の付かない売上：表示中のケースの割合で、残りの月の着地を動かしている額まで書く */
+  function looseNote() {
+    var L = obj(D.loose), xs = arr(L.items), v = num(get(L, 'carried', sel));
+    if (!xs.length) return [];
+    var kids = xs.map(function (x, i) { return (i ? '、' : '') + entName(x.entity) + 'の第' + x.period + '期に、製品の付かない売上' + okuU(x.value, true) + (x.reversal ? '（前年度の期末に同じ額の' + (x.value < 0 ? PLUS : MINUS) + 'あり）' : ''); });
+    kids.push('がある。「連結調整ほか」に入る。');
+    if (IS_HOLD) return [kids];                       /* 算定保留のときは、着地への影響を書かない */
+    if (v !== null && Math.abs(v) < 5) kids.push('一度きりの可能性があるが、この版では続く差に含めている。着地への影響はごくわずか。');      /* 5百万円未満は、億円で0.0になる */
+    else if (v !== null) kids = kids.concat(['一度きりの可能性があるが、この版では続く差に含めていて、' + sel + 'ケースの着地を約', money(Math.abs(v), false, '', 'loose.carried.' + sel), v < 0 ? '下げている。' : '上げている。']);
+    return [kids];
+  }
+
+  /* ---- 8 注記 ---- */
+  function renderS7() {
+    var box = clear(byId('s7'));
+    var ul = h('ul', { 'class': 'notes' });
+    ['値上げで注文が減る影響は含まない。', '連結調整の予算との差は、月平均に続く割合を掛けて見込む。在庫に残るグループ内の利益の変化は、個別に計算し直していない。', localNote().replace('ここの数字', '実績の数字') || null].concat(looseNote(), [ (IS_HOLD ? '取り戻す割合、続く割合' : '取り戻す割合' + pct(get(D, 'talks', 'recover')) + '、基本ケースの続く割合' + pct(get(D, 'assumptions', BASE, 'carry'))) + 'と、上振れ・下振れの前提は仮定。幅は、起こりやすさや上限・下限を示さない。', (IS_HOLD ? null : FX ? 'ランニングアウトルックの為替は、残りの月を見通しのレートで円に直した分。上振れ・下振れは、ドル・元・ペソを一律に3%動かす。費用は会社の通貨とみなしている。材料の元の通貨は未確認。為替予約は含まない。打ち手の効果は予算のレートのまま。' : '上振れ・下振れの為替は円／ドルだけを動かす' + (get(BASIS, 'landing.common.上振れ.fx') ? '（基準は' + str(get(D, 'periods', 'fx')) + ' ' + unitText(BASIS['landing.common.上振れ.fx'].inputs[1].value, '円/ドル') + '）' : '') + '。人民元、ドル建ての仕入れ、為替予約の影響と、数量と為替が重なる分は含まない。打ち手の効果は予算のレートで計算し、為替では変えない。'), '前提は、続く割合 → 数量 → 材料 → 為替の順に替える。重なる分は、後の前提に入る。', '過去の固定費の回収の差は「そのほかの差」に含む。この先の生産量による変化は、個別に予測していない。', '前倒しの出荷があれば、残りの月の売上を二重に数えている可能性がある。'].concat(arr(D.special).map(function (x) { return entName(x.entity) + '・取引先 ' + x.customer + '・製品 ' + x.item + '：' + x.text + (num(x.profit) === null ? '' : '（締めた月の利益 ' + okuU(x.profit, true) + '）') + '。'; }), [ '前年とは、前年の記録がそろっているときだけ比べる。', IS_HOLD ? '元の仕訳との照合の前に止めた。' : '元の仕訳と照合済み：' + arr(META.checked).join('、') + '。照合していない：' + arr(META.unchecked).join('、') + '。', (has(D, 'points') ? (str(get(D, 'points', 'label')).indexOf('AIが選び') === 0 ? '要点は、AIは番号を選ぶだけで、文は決まった型で作る。' : '要点の文は、AIではなく決まった型で作る。') : 'この画面に、AIが書いた文はない。'), '会社、取引先、金額はすべて架空。', str(META.number) ? '資料の番号 ' + META.number + '。会議資料と番号が同じなら、同じ数字から作られている。' : null])).forEach(function (t) { if (t) ul.appendChild(h('li', str(t).indexOf('元の仕訳と照合済み') === 0 ? { id: 'unchecked', tabindex: '-1' } : null, t)); });
+    box.appendChild(ul);
+  }
+
+  /* ケースで変わる所だけ描き直す */
+  function renderCase() {
+    if (!byId('basis').hidden) closeBasis();
+    safe(renderHeadings, 'tag2'); safe(renderS1, 's1-main'); safe(renderS2, 's2'); safe(renderS4Case, 's4-fx'); safe(renderS5, 's5'); safe(renderS6Case, 's6-case'); safe(renderS7, 's7');
+/*登録[*/    if (dealsApi && dealsApi.setCase) safe(function () { dealsApi.setCase(sel); }, 's6-deals');
+/*]登録*/  }
+  function gapWords(v, basis, than) {
+    v = num(v);
+    if (v === null) return null;
+    return Math.abs(v) * (SHIFT ? 1 : 100) < 0.5 ? [than + 'とほぼ同じ'] : [than + 'を', money(Math.abs(v), false, '', basis), v < 0 ? '下回る' : '上回る'];
+  }
+  function renderHeadings() {
+    var tops = arr(get(D, 'derived', 'top_factors')), f = FACTORS[tops[0]], todo = arr(D.decisions), x = num(get(D, 'bridge', 'budget', sel, 'short'));
+    heading('h2x', '2　予算までの橋', IS_HOLD || x === null ? null : [x > 0 ? '不足' : '上回る額', money(Math.abs(x), false, '', 'bridge.budget.' + sel + '.short'), 'の中身']);
+    var op = IS_HOLD ? null : gapWords(drv('kpi_vs_budget', 'op'), 'derived.kpi_vs_budget.op', '予算');
+    heading('h3x', '4　指標5つ', op ? ['営業利益は'].concat(op) : null);
+    heading('h4x', '5　差の理由', IS_HOLD || tops.length !== 1 || !f ? null : [(FACTORS.some(factorUnsub) ? '確認済みの中で最大は ' : '最大は ') + factorLabel(f) + ' ', money(f.total, true, '', 'factors[' + tops[0] + '].total')]);
+    heading('h5x', '6　なぜ公式フォーキャストと違うか（基本ケース）', IS_HOLD ? null : gapWords(get(D, 'derived', 'official_gap'), 'derived.official_gap', '公式フォーキャスト'));
+    heading('h6x', '7　今月決めること', IS_HOLD || !todo.length ? null : ['まず、' + (str(todo[0].title) === '価格の再交渉' ? '価格の再交渉に入るか' : str(todo[0].title) + 'に手を打つか')]);
+  }
+  function safe(fn, id) {
+    try { fn(); } catch (e) {
+      var box = byId(id);
+      if (box) { clear(box); box.appendChild(h('p', { 'class': 'hint', text: 'この欄は表示できません（データの形が想定と違います）。' })); }
+    }
+  }
+  function init() {
+    if (DATA === null || typeof DATA !== 'object' || Array.isArray(DATA)) {
+      byId('hd-status').appendChild(h('span', { 'class': 'badge state', text: 'データが入っていません' }));
+      return;
+    }
+    safe(renderHeader, 'hd-lists'); safe(renderSummary, 's0');
+    safe(buildToggle, 'toggle'); safe(renderHeadings, 'tag2');
+    safe(renderS1, 's1-main'); safe(renderS2, 's2'); safe(renderRO, 's-ro'); safe(renderPoints, 's-points'); safe(renderS3, 's3'); safe(renderS4, 's4');
+    safe(renderS5, 's5'); safe(renderS6, 's6');/*登録[*/ safe(renderDeals, 's6-deals');/*]登録*/ safe(renderS7, 's7');
+  }
+  init();
+})();
+</script>
+</body>
+</html>
