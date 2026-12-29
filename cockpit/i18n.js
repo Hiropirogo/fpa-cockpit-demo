@@ -1,7 +1,9 @@
 (() => {
   'use strict';
+  if (typeof MutationObserver !== 'function') return;
+  const body = document.body;
   const root = document.documentElement;
-  const dictionary = JSON.parse(document.querySelector('#cockpit-translations').textContent);
+  const dictionary = /*__I18N_JSON__*/null;
   const controls = document.querySelector('#cockpit-language');
   const hasJapanese = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
   const localizable = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}。、（）＝＋：・]/u;
@@ -34,13 +36,27 @@
   const termPattern = new RegExp(termKeys.map(escape).join('|'), 'g');
   let language = root.dataset.defaultLanguage === 'en' ? 'en' : 'ja';
 
+  const decimal = /\d+\.\d+/g;
+  const scenarioMark = /^(基本|上振れ|下振れ|予算) ([+＋−-]?\d.+)$/;
+  const calculationSuffix = '計算の根拠を見る';
+
   function english(source) {
     const key = normalize(source);
     if (!hasJapanese.test(key)) return localPunctuation(source);
     const amount = key.match(amountPattern);
+    const scenario = key.match(scenarioMark);
+    const numberTemplate = dictionary.numbers[key.replace(decimal, '¶')];
     let result;
-    if (amount) {
+    if (key !== calculationSuffix && key.endsWith(calculationSuffix)) {
+      const label = key.slice(0, -calculationSuffix.length).replace(/[\s　]+$/, '');
+      result = english(label) + ' — ' + dictionary.terms[calculationSuffix];
+    } else if (scenario) {
+      result = dictionary.terms[scenario[1]] + ' ' + english(scenario[2]);
+    } else if (amount) {
       result = amount[1].replace('＋', '+') + '\u00a0' + currencyUnits[amount[2]];
+    } else if (numberTemplate) {
+      const values = key.match(decimal);
+      result = numberTemplate.replace(/\{(\d+)\}/g, (_, index) => values[index]);
     } else if (Object.hasOwn(dictionary.messages, key)) {
       result = dictionary.messages[key];
     } else {
@@ -91,7 +107,7 @@
     }
   }
 
-  const observe = () => observer.observe(document.body, {
+  const observe = () => observer.observe(body, {
     subtree: true, childList: true, characterData: true,
     attributes: true, attributeFilter: attributes
   });
@@ -114,7 +130,7 @@
     for (const button of controls.querySelectorAll('button')) {
       button.setAttribute('aria-pressed', String(button.dataset.locale === next));
     }
-    translateTree(document.body);
+    translateTree(body);
     observe();
   }
 

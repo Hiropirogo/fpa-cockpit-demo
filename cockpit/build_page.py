@@ -47,14 +47,14 @@ def render(payload, *, default_language="ja") -> str:
     home = Path(__file__).resolve().parent
     html = (home / TEMPLATE).read_text(encoding="utf-8")
     html = html.replace('data-default-language="ja"', f'data-default-language="{default_language}"', 1)
-    for marker, filename in (
-        ("/*__I18N_JSON__*/null", "i18n.json"),
-        ("/*__I18N_JS__*/", "i18n.js"),
-    ):
-        content = (home / filename).read_text(encoding="utf-8").strip()
-        if html.count(marker) != 1 or "</script" in content.lower():
-            raise ValueError(f"{filename} の埋め込みを確認してください")
-        html = html.replace(marker, content, 1)
+    i18n = (home / "i18n.js").read_text(encoding="utf-8")
+    dictionary = (home / "i18n.json").read_text(encoding="utf-8").strip()
+    if (html.count("/*__I18N_JS__*/") != 1
+            or i18n.count("/*__I18N_JSON__*/null") != 1
+            or "</script" in (i18n + dictionary).lower()):
+        raise ValueError("言語切り替えの埋め込みを確認してください")
+    i18n = i18n.replace("/*__I18N_JSON__*/null", dictionary, 1)
+    html = html.replace("/*__I18N_JS__*/", i18n, 1)
     parts = len(DEALS_PART.findall(html))
     if not parts or any(html.count(mark) != n for mark, n in (("登録[", parts), ("]登録", parts))):
         raise ValueError("template.html の、登録の部分の目印が合いません")
