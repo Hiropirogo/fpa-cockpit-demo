@@ -15,6 +15,6 @@ python -m pip install -r requirements.txt
 python cockpit/make.py data/parts.json data/submissions.json out 2025 6
 ```
 
-Open the HTML in `out/` to explore the dashboard. The same run produces a PowerPoint deck, an Excel workbook, and JSON files that trace the reported figures. This command uses rule-based summaries and needs no API key. The dashboard and reports are in Japanese.
+Open the HTML in `out/` to explore the dashboard. The same run produces a PowerPoint deck, an Excel workbook, and JSON files that trace the reported figures. This command uses rule-based summaries and needs no API key. Use **English / 日本語** in the HTML header to switch languages without resetting the active scenario or drill-down. PowerPoint and Excel exports remain in Japanese.
 
 All companies, customers, and financial figures are fictional. The examples illustrate an FP&A workflow.

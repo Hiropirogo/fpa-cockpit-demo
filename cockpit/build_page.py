@@ -40,9 +40,21 @@ DEALS_PART = re.compile(r"(?:/\*登録\[\*/|<!--登録\[-->)(.*?)(?:/\*\]登録\
 SCRIPTS = (("/*__DEALS_JS__*/", "deals.js"), ("/*__DEALS_UI__*/", "deals_ui.js"))
 
 
-def render(payload) -> str:
+def render(payload, *, default_language="ja") -> str:
     """payload を template.html の目印に入れたHTMLを返す。payload は変えない。"""
-    html = (Path(__file__).resolve().parent / TEMPLATE).read_text(encoding="utf-8")
+    if default_language not in {"ja", "en"}:
+        raise ValueError("画面の初期言語は ja または en を指定してください")
+    home = Path(__file__).resolve().parent
+    html = (home / TEMPLATE).read_text(encoding="utf-8")
+    html = html.replace('data-default-language="ja"', f'data-default-language="{default_language}"', 1)
+    for marker, filename in (
+        ("/*__I18N_JSON__*/null", "i18n.json"),
+        ("/*__I18N_JS__*/", "i18n.js"),
+    ):
+        content = (home / filename).read_text(encoding="utf-8").strip()
+        if html.count(marker) != 1 or "</script" in content.lower():
+            raise ValueError(f"{filename} の埋め込みを確認してください")
+        html = html.replace(marker, content, 1)
     parts = len(DEALS_PART.findall(html))
     if not parts or any(html.count(mark) != n for mark, n in (("登録[", parts), ("]登録", parts))):
         raise ValueError("template.html の、登録の部分の目印が合いません")
