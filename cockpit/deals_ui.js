@@ -461,7 +461,7 @@ const DealsUI = (function () {
       a.deals.forEach(function (d) {
         const box = a.frozen[d.id] || {}, nowD = inList(b.deals, d.id);
         if (!nowD) return;
-        Object.keys(box).forEach(function (k) {
+        Object.keys(box).forEach(function (k) { 
           const hit = Object.keys(box[k]).filter(function (p) { return Object.keys(box[k][p]).some(function (x) {
             const ok = (may.value || []).some(function (v) { return v.d === d.id && v.item === k && v.ps.indexOf(p) >= 0 && (x === v.field || (x === 'auto' && v.field === 'target')); }), n1 = ((b.frozen[d.id] || {})[k] || {})[p];
             return !ok && (!n1 || n1[x] !== box[k][p][x]);
@@ -1346,7 +1346,7 @@ const DealsUI = (function () {
         el('h3', { text: form.id ? '打ち手を直す' : '打ち手を足す' }), form.others && Object.keys(form.others).length ? el('p', { 'class': 'du-warn', 'data-t': 'reset-note', text: '取引先を選び直したので、' + Object.keys(form.others).map(function (k) { return label(form.others[k]); }).join('、') + 'で入れた内容は、この登録に入りません。その取引先に戻すと、続きから入れられます。このまま登録したら、「残した打ちかけ」に移します。' }) : null,
         form.dueLost ? el('p', { 'class': 'du-warn', 'data-t': 'due-lost', text: '期限は、年月日が途中だったので残っていません。もう一度入れてください。' }) : null,
         el('div', { 'class': 'du-grid' }, [
-          f('会社と取引先（取り戻す割合30%で、試算が大きい順）', select('customer', customers.map(function (x) { return [x.e + '|' + x.c, label(x)]; }), form.e + '|' + form.c, function (v) { const k = v.split('|'), b = blank(k[0], k[1]);
+          f('会社と取引先（取り戻す割合30%で、試算が大きい順）', select('customer', customers.map(function (x) { return [x.e + '|' + x.c, label(x)]; }), form.e + '|' + form.c, function (v) { const k = v.split('|'), b = blank(k[0], k[1]); 
             /* 取引先ごとに打ちかけを持つ。選び直しても消さず、戻せば続きから入れられる */
             const bag = form.others || {}, key = form.e + '|' + form.c, filled = touched(form);
             delete form.others;
@@ -2066,7 +2066,7 @@ const DealsUI = (function () {
 
     refresh();
     return { setCase: function (c) { current = c; say(''); refresh(); },          // 読み上げの欄に、前のケースの着地を残さない
-
+     
       /* 点検の道具が、正本を読むための口。写しを返すので、ここから値は変えられない */
       peek: function () { return copy({ facts: facts, deals: deals, frozen: frozen, costs: costs, itemAct: itemAct, actLog: book.actLog, prevs: prevs, args: args(deals, costs) }); } };
   }

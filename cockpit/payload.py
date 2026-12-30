@@ -316,7 +316,7 @@ def build(data: dict, submissions: dict, year: int = 2025, n: int = 6) -> dict:
             "drill": {"customer": sorted(([e, c, math.fsum(v)] for (e, c), v in customers.items()), key=lambda r: (r[2], r[0], r[1])),
                       "product": sorted((list(r) for r in drill), key=lambda r: (r[3], r[0], r[1], r[2]))},
             "landing": {"common": common, "now": now}, "bridge": bridge, "previous": {**calc.previous(data, year, n), "n": n - 1} if n > 3 else {},      # n＝前回締めた月の期。登録画面が、前回の締め月に使う
-
+            
             "talks": deal, "backtest": _averages(misses), "breakdown": detail, "case_bridge": halves, "periods": {**periods(n), "fx": fx_period(year, n)}, "fx_in": fx_block(prepared, year, n, common, firms), "special": special(prepared), "keep": keep(prepared, trials, budget), "unchecked_by": UNCHECKED}
     module = calc._current()                            # 参考の「今の式」が、ケースごとに実際に使った前提
     gap_now = module.basis(data, year, n)["gap"]

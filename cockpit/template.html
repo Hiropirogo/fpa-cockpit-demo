@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="ja" data-default-language="ja">
+<html lang="ja">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -326,24 +326,12 @@ dl{margin:0}
 }
 @media (max-width:760px){.ro3{grid-template-columns:minmax(0,1fr);gap:8px}}
 @media (min-width:1241px){.tight.five th,.tight.five td{padding-left:2px;padding-right:2px}}
-.language-toggle{display:flex;gap:4px;margin-left:auto}
-.language-toggle button{padding:5px 11px;color:var(--text);background:var(--panel);border:1px solid var(--line);border-radius:4px;cursor:pointer}
-.language-toggle button[aria-pressed="true"]{color:var(--on-accent);background:var(--accent);border-color:var(--accent)}
-.language-toggle button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-.cockpit-intro{flex-basis:100%;margin:0 0 6px;color:var(--sub);font-size:16px}
-html[lang="en"] .sec-head,html[lang="en"] .top{overflow-wrap:anywhere}
-html[lang="en"] .tag,html[lang="en"] .word{white-space:normal}
 </style>
 </head>
 <body>
 <div class="wrap">
 <header class="top">
   <h1>経営の1画面</h1>
-  <div class="language-toggle" id="cockpit-language" role="group" aria-label="画面の言語">
-    <button type="button" data-locale="en" lang="en" aria-pressed="false">English</button>
-    <button type="button" data-locale="ja" lang="ja" aria-pressed="true">日本語</button>
-  </div>
-  <p class="cockpit-intro">架空の月次データで、着地見込み・予算差・為替影響を確認できます。</p>
   <div class="meta" id="hd-meta"></div>
   <div class="statusline" id="hd-status"></div>
   <div class="lists" id="hd-lists"></div>
@@ -434,9 +422,15 @@ html[lang="en"] .tag,html[lang="en"] .word{white-space:normal}
   function sub(a, b) { a = num(a); b = num(b); return (a === null || b === null) ? null : a - b; }
   function clear(n) { while (n.firstChild) n.removeChild(n.firstChild); return n; }
   /* 文字は必ず textContent か TextNode で入れる */
-  /* 文を一つのテキストノードに置き、言語切り替えで文脈を保つ。 */
+  /* 文字を入れる。会社名は、行の途中で割れないように包む（読み上げる文字は変わらない） */
   function put(e, t) {
-    e.appendChild(doc.createTextNode(str(t)));
+    t = str(t);
+    if (t.length < 5 || !/日本|米国|中国|メキシコ/.test(t) || /^(OPTION|TITLE|TEXTAREA)$/.test(e.tagName)) { e.appendChild(doc.createTextNode(t)); return; }
+    t.split(/(日本|米国|中国|メキシコ)/).forEach(function (x, i) {
+      if (!x) return;
+      if (i % 2 === 0) { e.appendChild(doc.createTextNode(x)); return; }
+      var f = doc.createElement('b'); f.className = 'fw'; f.textContent = x; e.appendChild(f);
+    });
   }
   function h(tag, attrs, kids) {
     var e = doc.createElement(tag), k;
@@ -1761,6 +1755,5 @@ var wk = function (k) { return 'fx_in.part.' + k + '.' + w.entity; };
   init();
 })();
 </script>
-<script>/*__I18N_JS__*/</script>
 </body>
 </html>
