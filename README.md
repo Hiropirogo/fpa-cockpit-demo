@@ -2,6 +2,8 @@
 
 An interactive monthly review for a fictional automotive parts group. It compares operating profit against budget, shows base, upside, and downside scenarios, and lets reviewers drill into variance drivers and exchange-rate effects.
 
+The full-year outlook also applies contract-based customer rebates and eliminates intercompany profit held in inventory. These accounting rules are the author's own assumptions and have not been reviewed by a certified public accountant; the inventory quantities are fictional.
+
 [Open the live dashboard](https://fpa-cockpit-demo.hirorinponpon.chatgpt.site/) · No sign-in required
 
 ## Generate the review

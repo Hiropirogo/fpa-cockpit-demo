@@ -18,6 +18,28 @@ FIXED = "定型文（AIは使っていない）"
 AI_LOG, APPROVAL_LOG = "_AIの履歴.jsonl", "_承認の履歴.jsonl"      # 要点の記録の名前のあとに付ける。記録と同じフォルダに置く
 
 
+def _rules_for_text(page: dict) -> dict:
+    """会計の決まり（契約リベートとグループ内の在庫）の、弱い所の印と、過去の外れが大きくなったか（up・down・same。分からなければ None）。章がなければ空。"""
+    rules = page.get("rules")
+    if not rules:
+        return {}
+    before, after = (((rules.get("misses") or {}).get(k) or {}).get("all") for k in ("before", "after"))
+    more = None if before is None or after is None else after - before
+    return {"rules": {"weak": rules.get("weak"), "miss": None if more is None else "same" if abs(more) < 0.05 else "up" if more > 0 else "down"}}
+
+
+def _flow(page: dict) -> dict:
+    """固定費の回収の差（計算ずみ）。会社ごとと、連結。出していない締めでは空。"""
+    baked = (page.get("ro") or {}).get("baked") or {}
+    return {"group": baked["total"], **baked["by"]} if baked else {}
+
+
+def _rebate(page: dict) -> dict:
+    """売価の差のうち、値引・リベートの分。会社ごとと、連結。planned は、予算に値引・リベートが入っているか。"""
+    by, whole = page["derived"].get("rebate"), page["derived"].get("rebate_total")
+    return {"planned": page["meta"].get("rebate_planned") is not False, "group": whole, **by} if by and whole is not None else {}
+
+
 def page_for_text(page: dict) -> dict:
     """文づくりに渡す分だけを取り出す。"""
     rates = list(((page.get("fx_in") or {}).get("rates") or {}).values())      # 着地に使った見通しのレート。月は、市場の値がある通貨の月
@@ -26,8 +48,8 @@ def page_for_text(page: dict) -> dict:
     out = {"fx": fx, "meta": {k: page["meta"][k] for k in ("year", "closed_months")}, "status": {"state": page["status"]["state"]}}
     if page["status"]["state"] == "hold":
         return {**out, "customers": [], "short_after": 0.0, "base_gap": 0.0, "recover": 0.0, "unsent": [], "once": {}}
-    return {**out, "customers": sorted({r[1] for r in page["drill"]["customer"]}), "short_after": page["talks"]["short_after"], "recover": page["talks"]["recover"], "unsent": [f["key"] for f in page["factors"] if f["total"] is None], "base_gap": page["talks"]["landing_before"] - page["bridge"]["budget"]["基本"]["budget"],
-            "once": {"group": page["once"]["total"], **page["once"]["by"]}}
+    return {**out, **_rules_for_text(page), "customers": sorted({r[1] for r in page["drill"]["customer"]}), "short_after": page["talks"]["short_after"], "recover": page["talks"]["recover"], "unsent": [f["key"] for f in page["factors"] if f["total"] is None], "base_gap": page["talks"]["landing_before"] - page["bridge"]["budget"]["基本"]["budget"],
+            "once": {"group": page["once"]["total"], **page["once"]["by"]}, "flow": _flow(page), "rebate": _rebate(page)}
 
 
 def names_ok(page: dict) -> bool:
@@ -270,10 +292,64 @@ def made_ok(logs: dict | None, record: dict) -> bool:
     return any(all(x[k] == record.get(k) for k in ("run", "close", "data", "version", "model", "answers", "reasons", "selection")) for x in (logs or {}).get("runs", ()))
 
 
+def _when(page) -> str:
+    """「累計」が、会社ごとのどの月か。"""
+    by, names, spans = page["periods"]["by"], page["meta"]["entities"], {}
+    for k, x in by.items():
+        if k in names:
+            spans.setdefault(x["closed"], []).append(names[k])
+    return "「累計」は、" + "、".join(f"{'・'.join(v)}が{k}" for k, v in spans.items()) + "。"
+
+
+def _premises(page) -> list:
+    """承認する人が、要点の数字を読むときに要る前提。画面のデータから作る。AIは書かない。"""
+    yen, keep, talks, loose = narrative.yen, page["keep"], page["talks"], page.get("loose")
+    rate = lambda v: f"{v * 100:.0f}%"  # noqa: E731
+    d = lambda v: narrative._dec(v)  # noqa: E731
+    out = [f"着地見込み（基本）は、数量と売価の、予算との差の{rate(keep['rate'])}が、残りの月も続くと仮定している。"]
+    best = next((r for r in keep["rows"] if r["rate"] == keep["best"]), None)
+    mine = next((r for r in keep["rows"] if r["rate"] == keep["rate"]), None)
+    if best and mine and best is not mine and None not in (best["miss"], mine["miss"]):
+        out[0] += f"過去{keep['count']}回の締めでは、{rate(best['rate'])}のほうが外れの平均が小さい（{mine['miss']:.1f}億円に対し{best['miss']:.1f}億円）。今回も{rate(best['rate'])}なら、着地見込みは{yen(d(best['landing']), best['landing'] < 0)}。"
+    said = {"volume": ("数量が{}多い", "数量が{}少ない"), "material": ("材料が{}高い", "材料が{}安い"), "usd": ("{}の円安", "{}の円高")}
+    for c in ("上振れ", "下振れ"):
+        a = page["assumptions"][c]
+        parts = [f"差の{rate(a['carry'])}が続く", *(said[k][a[k] < 0].format(rate(abs(a[k]))) for k in said if a[k])]
+        row = next((r for r in keep["rows"] if r["rate"] == a["carry"]), None)
+        miss = "" if not row or row["miss"] is None else f"{rate(a['carry'])}続くとしたときの、過去の外れの平均は{row['miss']:.1f}億円" + ("で、基本より大きく、根拠は弱い。" if mine and mine["miss"] is not None and row["miss"] > mine["miss"] + 0.05 else "。")
+        out.append(f"{c}は、{'、'.join(parts)}と、同時に仮定した額。{miss}起こりやすさは未確認。")
+    misses = (page.get("rules") or {}).get("misses") or {}
+    before, after = ((misses.get(k) or {}).get("all") for k in ("before", "after"))
+    if before is not None and after is not None:
+        out.append(f"会計の決まりを入れると、過去{misses['count']}回の締めの、着地と実績の外れの平均は、{before:.1f}億円から{after:.1f}億円に変わる。")
+    if loose and abs(loose["carried"]["基本"]) >= 0.5:
+        out.append(f"製品の付かない売上（{yen(d(loose['total']), True)}）は、一度きりの可能性があるが、残りの月にも続くとして、着地見込みに{yen(d(loose['carried']['基本']), True)}を入れている。")
+    if talks["effect"] >= 0.5:
+        out.append(f"価格交渉の試算は、これから交渉できる期間の売価不足{yen(d(page['derived']['talks_base']['short']), False)}の{rate(talks['recover'])}を取り戻し、そのとき増えるリベートを引いた額。締めた月の売価・値引の差とは、期間も範囲も違う。値上げで注文が減る影響は含まず、交渉の費用は0と仮定。")
+        short, look = (page.get("rules") or {}).get("shortfall"), talks.get("effect_outlook")
+        if short and look is not None and talks.get("landing_outlook") is not None:
+            two = lambda v: f"{narrative._rounded(d(v), v < 0, -2, 2)}億円"  # noqa: E731     2つのレートの差が見えるように、小数2桁
+            out.append(f"価格交渉を2つのレートで比べると、予算のレートでは、売価不足{two(short['budget'])}、効果＋{two(talks['effect'])}、交渉後の着地{two(talks['landing_after'])}（参考）。見通しのレートでは、売価不足{two(short['outlook'])}、効果＋{two(look)}、交渉後の着地{two(talks['landing_outlook'])}。")
+    gaps = page["bridge"].get("to_common")
+    if gaps:
+        whole, names = d(gaps["landing"]) - d(gaps["official"]), {"actualize": "締めた月を実績に置き換えた分", "carry": "予算との差が、どこまで続くかの見込みの違い", "once": "一度だけの費用を続けない分", "volume": "数量の計算方法の違い", "price": "単価の計算方法の違い", "rebate": "リベートの計算方法の違い", "fx": "着地に入れた為替", "deal": "リベートを契約どおりに計算し直した差", "stock": "グループ内の売買を在庫の表で計算し直した差"}
+        same = [(k, d(gaps[k])) for k in names if gaps.get(k) is not None and (d(gaps[k]) < 0) == (whole < 0)]
+        if abs(whole) >= narrative._HALF and same:
+            top = max(same, key=lambda x: abs(x[1]))
+            out.append(f"公式フォーキャストは{yen(d(gaps['official']), gaps['official'] < 0)}。着地見込みとの差{yen(whole, True)}の、いちばん大きい理由は、{names[top[0]]}（{yen(top[1], True)}）。")
+    checked = (page.get("fx_in") or {}).get("checked_text")
+    if checked:
+        out.append(f"過ぎた月（中国・メキシコの、決算が早い分）は、その月のレートを使う。{checked}")
+    if page["meta"].get("unchecked"):
+        out.append("元の仕訳と照合していないもの：" + "、".join(page["meta"]["unchecked"]) + "。着地見込み、売価と工場の費用の差、為替、交渉の額は、これらを使った試算を含む。")
+    return out
+
+
 def sheet(page, stamp, lines, hyps, note, strange, approval=None) -> str:
     e = html.escape
     rows = lambda part: "".join(f"<li>{e(x['text'])}<small>（{e('、'.join(x['cards']))}）</small></li>" for x in part)  # noqa: E731
-    must, picked = lines[:narrative.MUST], lines[narrative.MUST:]     # 最初の3行は、必ず出す行（着地見込み、営業利益、悪いほうと良いほうの着地）
+    count = narrative.must_count(lines)
+    must, picked = lines[:count], lines[count:]     # 最初の行は、必ず出す行（着地見込み、営業利益、悪いほうと良いほうの着地、リベートと在庫を計算し直した差）
     asks = "".join(f"<li><b>仮説（未確認）</b>：{e(h['text'])}<br>もとの事実：{e(h['fact'])}<br>確かめる相手：{e(h['ask'])}／資料：{e(h['doc'])}</li>" for h in hyps)
     state = f"承認済み（{e(APPROVERS[approval['by']])}、{e(approval['at'])}）。" if approval else "承認前。会議では使わない。"
     return f"""<!DOCTYPE html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>要点の承認</title>
@@ -281,7 +357,8 @@ def sheet(page, stamp, lines, hyps, note, strange, approval=None) -> str:
 <h1>今月の要点（{e(page['meta']['close_label'])}、架空データ）</h1><p class="warn">{state}</p><p>この面接版には、ログインと本人確認がない。承認の記録は、「この文を見て選んだ」という手順の記録で、本人だという証明ではない（試用版では、ログインと役割で本人を確かめる）。</p>
 <h2>必ず出す要点（{len(must)}件。プログラムが毎月出す。AIは選んでいない）</h2><ol>{rows(must)}</ol>
 <h2>AIが選んだ要点（{len(picked)}件。文はプログラムが作る）</h2><ol start="{len(must) + 1}">{rows(picked) or '<li>なし</li>'}</ol>
-<h2>仮説（事実ではありません。確かめるための問いです）</h2><ul>{asks or '<li>なし</li>'}</ul><p>表示は四捨五入のため、合計が合わないことがあります。影響は、営業利益へのプラス・マイナスで書いています。</p><p>{e(note)}</p><p>異常で使わなかったカード：{e('、'.join(strange)) or 'なし'}</p>
+<h2>数字を読むときの前提と、弱い所</h2><ul>{''.join(f'<li>{e(x)}</li>' for x in _premises(page))}</ul>
+<h2>仮説（事実ではありません。確かめるための問いです）</h2><ul>{asks or '<li>なし</li>'}</ul><p>表示は四捨五入のため、合計が合わないことがあります。影響は、営業利益へのプラス・マイナスで書いています。{e(_when(page))}</p><p>{e(note)}</p><p>異常で使わなかったカード：{e('、'.join(strange)) or 'なし'}</p>
 <h2>承認の印</h2><p><code>{stamp[:8]}</code>　この印と、承認する人の番号（{e('、'.join(f'{k}＝{v}' for k, v in APPROVERS.items()))}）を付けて承認すると、上の要点が画面と会議資料に、仮説が画面に出ます（会議資料には、仮説は出ません）。数字や文が1文字でも変わると、承認は無効になります。</p></html>"""
 
 
@@ -372,4 +449,4 @@ def _points(page: dict, cards: list, record, logs=None) -> dict:
     why = _unproved(page, cards, checked(logs, text, cards) if logs else logs, record)
     if why:
         return {**plain, "note": f"{why}ため、定型文に戻しました。承認用のページを作り直して、承認を取り直してください"}
-    return {"label": f"AIが選び、プログラムが検査し、{APPROVERS[approval['by']]}が{approval['at']}に承認（最初の3行はプログラムが必ず出す。この面接版では本人確認なし）", "lines": now["lines"], "hypotheses": now["hypotheses"], "note": ""}
+    return {"label": f"AIが選び、プログラムが検査し、{APPROVERS[approval['by']]}が{approval['at']}に承認（最初の{narrative.must_count(now['lines'])}行はプログラムが必ず出す。この面接版では本人確認なし）", "lines": now["lines"], "hypotheses": now["hypotheses"], "note": ""}

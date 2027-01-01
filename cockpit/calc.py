@@ -21,6 +21,13 @@
 - 5の closed の v1 は今回の v（今回の s で計算した v）。P1 の実績数量が0なら P1＝P0。
 - 6の to_common の carry が引く rest は、official の rest（残りの月の 公式−予算）。
 - 今の式の3ケースは current_landing を呼ぶだけ。検査のあとで呼び、そこで出た例外はそのまま返す。
+
+着地に足す2つの差（設計書の付録F。L(リベート, 在庫) は、2つの切り替えで計算した着地）
+- deal＝リベートを契約どおりに計算し直した差 ＝ L(入,切) − L(切,切)。今までの率で計算した分との差で、リベートの総額ではない。
+- stock＝グループ内の売買を在庫の表で計算し直した差 ＝ L(入,入) − L(入,切)。在庫の増減の額ではない。
+- 順番はいつもこのとおり。片方だけを入れた設定では、入れていない方は0。どの行にも、いつも deal と stock の欄がある。
+- to_common と previous の rebate は、率で計算したリベートの分のまま。率との差だけを deal に入れるので、二重にならない。rebate ＋ deal が、契約で計算したリベートの分になる。
+- previous の closed の deal・stock は、前回その月に見込んだ額のマイナス（実績は、ほかの行に入っている）。
 """
 from __future__ import annotations
 
@@ -36,17 +43,19 @@ ENTITIES = tuple(_COMPANIES)
 # 着地に入れるもの。変えるときは、ここだけを直す（1回だけ替えるなら、各関数の options に渡す）。
 #   fx        False は、為替を入れていない試験用（本番の make.py では使えない。trial() の文字を画面に出す）。為替（取引・換算・重なり、予算のレートの会社差、もう過ぎた月の実際のレート）。本人が2026-12-28に「入れる」と決めた
 #   outlook   見通しのレート。calendar＝締めの暦の月（基本）、{"USD":…, "CNY":…, "MXN":…}＝CFOが決めた率。ほかの値は fx.py の OUTLOOK
-#   rebate    True＝架空の契約の年額に替える（本人が未定）。False＝今の割合
-#   cons      True＝在庫の表で連結調整を動かす（本人が未定）。False＝今のまま
+#   rebate    True＝リベートを契約どおりに計算し直す（架空の契約。付録FのF2〜F4）。本人が2026-12-31に「入れる」と決めた。False＝率で計算した額のまま
+#   cons      True＝グループ内の売買を在庫の表で計算し直す（架空の明細。付録FのF5）。本人が2026-12-31に「入れる」と決めた。False＝予算のまま
+#             2つとも、公認会計士の確認は受けていない。2つを False にすると、入れる前の着地に戻る
 #   loose_sale keep＝製品の付かない売上を続く差に入れる（今のまま）、once＝一度きりとして外す（本人が未定）
 #   table     fx_table.json の代わりの表（試験用）
-SETTINGS = {"fx": True, "outlook": "calendar", "rebate": False, "cons": False, "loose_sale": "keep", "table": None}
+#   material_base 材料の割合の分母。same＝割合を掛ける相手と同じ、外部の売上明細の標準原価の実績（本人が2026-12-31に決めた）、consol＝連結の標準原価の実績（前の計算に戻る）。割合は _prep_body の1か所だけで決め、fx.py もそれを使う
+SETTINGS = {"fx": True, "outlook": "calendar", "rebate": True, "cons": True, "loose_sale": "keep", "table": None, "material_base": "same"}
 MATERIALS = ("mat_STEEL", "mat_ALUMINUM", "mat_COPPER", "mat_RESIN", "mat_SEMICON", "mat_RUBBER", "mat_CPI")
 PASSED = ("mat_STEEL", "mat_ALUMINUM")      # 売価に転嫁できる材料
 PASS_THROUGH = 0.225
 # 締めた月の差が、残りの月にも続く割合（どれも仮定）。変えるときは、ここだけを直す。計算・根拠・画面と会議資料の文・打ち手の計算は、全部ここから出る。
-# 上振れ・下振れは、締めた月が予算に未達のときの値。予算を超えているときは、2つを入れ替えて使う。
-# 基本の85%は、本人が2026-12-28に決めた。過去2年の締めで、比べた9つ（KEEP_TRIALS）の中で着地の外れの平均がいちばん小さかった割合。1%刻みでは83%が最小で、差は約0.04億円（根拠は payload の keep に計算して出す）。
+# 上振れ・下振れの2つの割合は、着地が大きくなる方を上振れ、小さくなる方を下振れに使う（_case_k）。下の並びは、割合が小さい方が着地が大きいときの値で、逆の締めでは2つを入れ替える。
+# 基本の85%は、本人が2026-12-28に決めた。今の着地（為替・契約リベート・在庫を入れたもの）では、過去18回の締めの外れの平均は85%で6.47億円、100%で5.78億円で、100%のほうが小さい（根拠は payload の keep の表。画面と会議資料にも書く）
 # 参考に出す「今の式」（以前からの月次報告と同じ計算）は別で、current_landing.CARRY_BASE の割合のまま変えない。
 KEEP = {"基本": 0.85, "上振れ": 0.5, "下振れ": 1.0}
 K_BASE = KEEP["基本"]
@@ -169,6 +178,7 @@ def _inspect(data, y, n, official=True):
 
     # 外部の取引だけ。予算は円の列、実績は予算レートの列
     raw = {"PLN": defaultdict(lambda: ([], [], [])), "ACT": defaultdict(lambda: ([], [], []))}
+    outside = []                                        # 外部の売上明細の標準原価の実績。材料の使用額と同じ、記帳した月のレートの円（row[9]）。予算レートの円（row[10]）ではない
     for row in data["pvm"]:
         entity, period, version = row[0], row[2], row[5]
         if row[1] != y or entity not in ENTITIES or version not in raw or str(row[4])[:1] != entity[:1]:
@@ -179,11 +189,13 @@ def _inspect(data, y, n, official=True):
         cell[0].append(_number(row[6], "数量（pvm）"))
         cell[1].append(_number(row[7] if version == "PLN" else row[8], "売上（pvm）"))
         cell[2].append(_number(row[9] if version == "PLN" else row[10], "標準原価（pvm）"))
+        if version == "ACT":
+            outside.append(_number(row[9], "標準原価（pvm）"))
 
     # 率。割る数だけが0なら、ここで止まる
     material = math.fsum(v for e in ENTITIES for k in MATERIALS for v in sc.get((e, k), ()))
     passed = math.fsum(v for e in ENTITIES for k in PASSED for v in sc.get((e, k), ()))
-    s = _rate(material, -total("CONS", "ACT", ("C_STD",), done), "材料の割合 s")
+    base = {"same": math.fsum(outside), "consol": -total("CONS", "ACT", ("C_STD",), done)}
     g = _rate(passed, material, "転嫁できる割合 g")
     f, r = {}, {}
     for e in ENTITIES:
@@ -194,18 +206,32 @@ def _inspect(data, y, n, official=True):
     usd = math.fsum(rates[p][0] for p in done) / n
     mexico = _rate(total("4000", "ACT", OP, done), usd, "為替の影響（メキシコの実績÷USDの平均レート）")
     return {"data": data, "year": y, "n": n, "done": done, "rest": rest, "q": q, "total": total, "sc": sc, "x": x, "raw": raw,
-            "s": s, "g": g, "f": f, "r": r, "e": usd, "mexico": mexico}
+            "material": material, "base": base, "material_base": SETTINGS["material_base"], "g": g, "f": f, "r": r, "e": usd, "mexico": mexico}
+
+
+def _no_planned_rebate(data, y):
+    """予算に値引・リベートが入っていれば止める（契約で計算した額と二重に引くため。付録FのF8）。"""
+    found = defaultdict(set)
+    for entity, year, period, version, code, value in data["pl"]:
+        if year == y and version == "PLN" and code == "REV_DED" and value != 0:
+            found[entity].add(period)
+    if found:
+        raise fx_check.Hold([{"entity": e, "currency": "", "kind": "契約リベート", "months": sorted(v), "why": f"{NAMES.get(e, '連結')}の{y}年度の予算に、値引・リベートの額がある（第{'・'.join(map(str, sorted(v)))}期）。契約で計算した額と二重に引くので、計算できない"} for e, v in sorted(found.items())])
 
 
 def _prep(checked, options=None):
     """締めの準備。着地に為替などを入れるときは、fx に計算の部品を付ける。"""
+    if "material_base" in (options or {}):
+        checked = {**checked, "material_base": options["material_base"]}
     b, o = _prep_body(checked), {**SETTINGS, **(options or {})}
     if set(o) != set(SETTINGS):
         raise ValueError(f"知らない設定です：{sorted(set(o) - set(SETTINGS))}")
-    b["settings"], b["fx"] = o, None
+    b["settings"], b["fx"], b["memo"] = o, None, {}      # memo は、同じ前提の着地を2回計算しないための控え（_run）
+    if o["rebate"]:
+        _no_planned_rebate(checked["data"], checked["year"])
     if o["fx"] or o["rebate"] or o["cons"] or o["loose_sale"] != "keep":
         import fx
-        b["fx"] = fx.Model(checked["data"], fx.TABLE if o["table"] is None else o["table"], checked["year"], checked["n"], o["outlook"], {"loose_sale": o["loose_sale"]})
+        b["fx"] = fx.Model(checked["data"], fx.TABLE if o["table"] is None else o["table"], checked["year"], checked["n"], o["outlook"], {"loose_sale": o["loose_sale"], "material_base": o["material_base"]})
         unused = [k for k, on in (("契約リベート", o["rebate"]), ("連結調整", o["cons"])) if not on]
         b["fx"].notices = [x for x in b["fx"].notices if not x["kind"].startswith(tuple(unused))]      # 着地に使っていない明細の欠けは、知らせない
     return b
@@ -214,7 +240,8 @@ def _prep(checked, options=None):
 def _prep_body(checked):
     """年度・締めた月数で決まる数字（K とケースの前提に関係しないもの）。検査を通った結果から作る。"""
     n, done, rest, q, total, sc = (checked[k] for k in ("n", "done", "rest", "q", "total", "sc"))
-    s, g, f, r, x, e = (checked[k] for k in ("s", "g", "f", "r", "x", "e"))
+    g, f, r, x, e = (checked[k] for k in ("g", "f", "r", "x", "e"))
+    s = _rate(checked["material"], checked["base"][checked["material_base"]], "材料の割合 s")
     unbooked = {entity: r[entity] * total(entity, "ACT", ("REV_EXT",), range(q + 1, n + 1)) for entity in ENTITIES}
     u_total = math.fsum(unbooked.values())
 
@@ -285,7 +312,7 @@ def _multiplier(item, k):
 def without(b, entity, customer, months):
     """1つの取引先の、months の期の注文が全部なくなった場合の準備。ほかの月と、そのほかの差（固定費など）は変えない。lost は、注文がなくなる期。"""
     cut = lambda x: {**x, "items": {key: {**item, "lost": frozenset(months)} if key[:2] == (entity, customer) else item for key, item in x["items"].items()}}  # noqa: E731
-    out = cut(b)
+    out = {**cut(b), "memo": {}}
     if b["fx"]:
         m = out["fx"] = copy.copy(b["fx"])
         m.b, m.b0 = cut(m.b), cut(m.b0)
@@ -308,41 +335,59 @@ def _lines(b, k, volume=0.0, material=0.0):
     return out
 
 
+def _run(b, move, rebate, cons, loose):
+    """リベート・在庫・製品の付かない売上の切り替えだけを替えた着地と、残りの月ごとの利益。為替は設定のまま。move は (続く割合, 数量, 材料, 円ドル)。
+    同じ前提の計算は1回だけにして、b["memo"] の控えを使い回す。"""
+    key = (*move, rebate, cons, loose)
+    if key not in b["memo"]:
+        k, volume, material, usd = move
+        if not b["fx"] or not (b["settings"]["fx"] or rebate or cons or loose != "keep"):
+            b["memo"][key] = _landing_body(b, k, volume, material, usd)
+        else:
+            rule, b["fx"].rule = b["fx"].rule, {**b["fx"].rule, "loose_sale": loose}
+            try:
+                total, info = b["fx"].landing(k, fx=b["settings"]["fx"], rebate=rebate, cons=cons, volume=volume, material=material, usd=usd, detail=True)
+            finally:
+                b["fx"].rule = rule
+            b["memo"][key] = total, info["months"]
+    total, months = b["memo"][key]
+    return total, dict(months)
+
+
 def _landing(b, k, volume=0.0, material=0.0, usd=0.0):
-    """着地と、残りの月ごとの利益。設定に入れたもの（為替など）を含む。"""
-    if not b["fx"]:
-        return _landing_body(b, k, volume, material, usd)
+    """着地と、残りの月ごとの利益。設定に入れたもの（為替、契約リベート、在庫など）を全部含む。"""
     o = b["settings"]
-    total, info = b["fx"].landing(k, fx=o["fx"], rebate=o["rebate"], cons=o["cons"], volume=volume, material=material, usd=usd, detail=True)
-    return total, info["months"]
+    return _run(b, (k, volume, material, usd), o["rebate"], o["cons"], o["loose_sale"])
+
+
+def _step(b, after, before):
+    """2つの着地の差：(合計, 月ごと)。"""
+    return after[0] - before[0], {p: after[1][p] - before[1][p] for p in b["rest"]}
+
+
+def _fx_added(b, k, volume=0.0, material=0.0, usd=0.0):
+    """着地に入る為替：(合計, 月ごと)。リベートと在庫を入れない側（L(切,切)）で計算する。為替を入れるときは、円／ドルの感応度（exposure）は使わない。"""
+    o = b["settings"]
+    body = _landing_body(b, k, volume, material, 0.0 if o["fx"] else usd)
+    return _step(b, _run(b, (k, volume, material, usd), False, False, "keep"), body)      # 為替を入れない設定では、同じ計算どうしなので0
 
 
 def _added(b, k, volume=0.0, material=0.0, usd=0.0):
-    """予算レートの円で計算した着地（_landing_body）に足したもの：(為替, そのほかの切り替え)。どちらも (合計, 月ごと)。
-    為替を入れるときは、円／ドルの感応度（exposure）は使わない。"""
-    none = (0.0, dict.fromkeys(b["rest"], 0.0))
-    if not b["fx"]:
-        return none, none
-    o = b["settings"]
-    body = _landing_body(b, k, volume, material, 0.0 if o["fx"] else usd)
-    full = _landing(b, k, volume, material, usd)
-    if o["rebate"] or o["cons"] or o["loose_sale"] != "keep":
-        if o["fx"]:
-            rule, b["fx"].rule = b["fx"].rule, {**b["fx"].rule, "loose_sale": "keep"}
-            total, info = b["fx"].landing(k, fx=True, rebate=False, cons=False, volume=volume, material=material, usd=usd, detail=True)
-            b["fx"].rule = rule
-            middle = total, info["months"]
-        else:
-            middle = body
-    else:
-        middle = full
-    step = lambda x, y: (x[0] - y[0], {p: x[1][p] - y[1][p] for p in b["rest"]})
-    return step(middle, body), step(full, middle)
+    """予算レートの円で計算した着地（_landing_body）に足したもの：(為替, そのほかの切り替え, deal, stock)。どれも (合計, 月ごと)。
+    そのほかの切り替えは、製品の付かない売上だけ（ふだんは0）。deal＝L(入,切)−L(切,切)、stock＝L(入,入)−L(入,切)。body ＋ 4つ ＝ _landing。"""
+    o, move = b["settings"], (k, volume, material, usd)
+    plain, off, deal, both = (_run(b, move, *x) for x in ((False, False, "keep"), (False, False, o["loose_sale"]), (o["rebate"], False, o["loose_sale"]), (o["rebate"], o["cons"], o["loose_sale"])))
+    return _fx_added(b, *move), _step(b, off, plain), _step(b, deal, off), _step(b, both, deal)
 
 
 def trial():
     """本番の設定でないときに、画面と会議資料のいちばん上に出す文字。ふだんは None。"""
-    return "為替を入れていない試験用" if not SETTINGS["fx"] else "試験用のレートの表を使っている" if SETTINGS["table"] is not None else None
+    if not SETTINGS["fx"]:
+        return "為替を入れていない試験用"
+    if SETTINGS["table"] is not None:
+        return "試験用のレートの表を使っている"
+    off = [w for k, w in (("rebate", "契約リベート"), ("cons", "グループ内の在庫")) if not SETTINGS[k]] + (["材料の割合の新しい分母"] if SETTINGS["material_base"] != "same" else [])
+    return "・".join(off) + "を入れていない試験用" if off else None
 
 
 def notices(b):
@@ -365,13 +410,17 @@ def _landing_body(b, k, volume=0.0, material=0.0, usd=0.0):
 
 
 def _case_k(b, case):
-    """ケースの継続率 K。未達が続くほど下振れ、超過が続くほど上振れ。"""
-    over = b["gap"] - b["x"]
+    """ケースの続く割合 K。数量・材料・為替は基本のまま、続く割合だけを50%と100%にした着地（設定に入れたものを全部含む）を比べ、
+    着地が大きくなる方を上振れ、小さくなる方を下振れに使う（付録FのF1）。差が10,000円以内なら、どちらも基本の割合。
+    向きは1つの準備 b につき1回だけ決まり、L(切,切)・L(入,切) の内訳にも同じ割合を使う。b は _prep の結果。"""
+    if "settings" not in b:                             # 為替の部品の中の準備（fx.Model の b）だけでは、着地を計算できない。前の決め方（連結の予算差）で黙って代えない
+        raise ValueError("続く割合の向きは、calc._prep の結果から決めてください")
+    over = _landing(b, KEEP["下振れ"])[0] - _landing(b, KEEP["上振れ"])[0]
     return K_BASE if abs(over) <= BAND else _keep(case, over)
 
 
 def _keep(case, over):
-    """KEEP の値。予算を超えているとき（over がプラス）は、上振れと下振れを入れ替える。"""
+    """KEEP の値。over がプラス（下振れの割合の方が、着地が大きい）なら、上振れと下振れを入れ替える。"""
     return KEEP[{"上振れ": "下振れ", "下振れ": "上振れ"}.get(case, case) if over > 0 else case]
 
 
@@ -380,36 +429,45 @@ def percent(value):
     return f"{value * 100:g}%"
 
 
+def _case_row(b, k, volume, material, usd):
+    """1つのケースの着地と、基本との差の内訳。landing ＝ 基本の landing ＋ carry ＋ volume ＋ material ＋ fx ＋ deal ＋ stock（＋ more）。"""
+    base = _landing_body(b, K_BASE)[0]
+    l1, l2, l3 = _landing_body(b, k)[0], _landing_body(b, k, volume)[0], _landing_body(b, k, volume, material)[0]
+    l4 = _landing_body(b, k, volume, material, 0.0 if b["settings"]["fx"] else usd)[0]
+    (fx0, more0, deal0, stock0), (fx1, more1, deal1, stock1) = ([v[0] for v in x] for x in (_added(b, K_BASE), _added(b, k, volume, material, usd)))
+    row = {"landing": _landing(b, k, volume, material, usd)[0], "carry": l1 - base, "volume": l2 - l1, "material": l3 - l2, "fx": l4 - l3 + fx1 - fx0}
+    if b["settings"]["fx"]:
+        still = _fx_added(b, k, volume, material)[0]
+        row.update(fx_in=fx1, fx_shift=fx1 - still, fx_mix=still - fx0)
+    if more0 or more1:
+        row.update(more_in=more1, more=more1 - more0)
+    return {**row, "deal_in": deal1, "stock_in": stock1, "deal": deal1 - deal0, "stock": stock1 - stock0}
+
+
 def _common(b):
     """新しい式の3ケース。継続率→数量→材料→為替の順に1つずつ替える。
 
     続く割合・数量・材料の差は、予算レートの円で計算する（根拠カードの足し算と同じ）。為替（fx）は、ケースの着地に入る為替の全部 − 基本に入る為替。
-    fx_shift＝レートを3%動かした分、fx_mix＝続く割合・数量・材料が変わって、為替の額も変わる分（2つの合計が fx）。"""
-    if b["fx"]:
-        base, (fx0, more0) = _landing_body(b, K_BASE)[0], (v[0] for v in _added(b, K_BASE))
-        out = {}
-        for case in CASES:
-            k, (volume, material, usd) = _case_k(b, case), SHIFT[case]
-            l1, l2, l3 = _landing_body(b, k)[0], _landing_body(b, k, volume)[0], _landing_body(b, k, volume, material)[0]
-            l4 = _landing_body(b, k, volume, material, 0.0 if b["settings"]["fx"] else usd)[0]
-            (fx1, more1), still = (v[0] for v in _added(b, k, volume, material, usd)), _added(b, k, volume, material)[0][0]
-            row = {"landing": _landing(b, k, volume, material, usd)[0], "carry": l1 - base, "volume": l2 - l1, "material": l3 - l2, "fx": l4 - l3 + fx1 - fx0}
-            if b["settings"]["fx"]:
-                row.update(fx_in=fx1, fx_shift=fx1 - still, fx_mix=still - fx0)
-            if more0 or more1:
-                row.update(more_in=more1, more=more1 - more0)
-            out[case] = row
-        return out
-    base = _landing(b, K_BASE)[0]
-    out = {}
-    for case in CASES:
-        k, (volume, material, usd) = _case_k(b, case), SHIFT[case]
-        l1 = _landing(b, k)[0]
-        l2 = _landing(b, k, volume)[0]
-        l3 = _landing(b, k, volume, material)[0]
-        l4 = _landing(b, k, volume, material, usd)[0]
-        out[case] = {"landing": l4, "carry": l1 - base, "volume": l2 - l1, "material": l3 - l2, "fx": l4 - l3}
-    return out
+    fx_shift＝レートを3%動かした分、fx_mix＝続く割合・数量・材料が変わって、為替の額も変わる分（2つの合計が fx）。
+    deal_in・stock_in＝そのケースの着地に入る額（契約の段階の判定からケースごとに計算し直す）、deal・stock＝基本に入る額との差。"""
+    return {case: _case_row(b, _case_k(b, case), *SHIFT[case]) for case in CASES}
+
+
+ROW_NAMES = {"carry": "続く割合", "volume": "数量", "material": "材料", "fx": "為替", "more": "製品の付かない売上", "deal": "リベートを契約どおりに計算し直した差", "stock": "グループ内の売買を在庫の表で計算し直した差"}
+
+
+def order(b):
+    """上振れ≧基本≧下振れの検査。数量・材料・為替を動かす前と後の両方で見る。崩れていれば、逆にした行の額を書いた文、合っていれば None。止めない。
+    基本との差で比べる。0.000001百万円以内の差は、計算の端数とみなす。"""
+    base, out = _landing(b, K_BASE)[0], []
+    for when, moved in (("数量・材料・為替を動かす前", False), ("数量・材料・為替を動かした後", True)):
+        for case, sign, word in (("上振れ", 1, "小さい"), ("下振れ", -1, "大きい")):
+            row = _case_row(b, _case_k(b, case), *(SHIFT[case] if moved else SHIFT["基本"]))
+            gap = row["landing"] - base
+            if gap * sign < -1e-6:
+                wrong = "、".join(f"{name} {row[key]:+,.2f}百万円" for key, name in ROW_NAMES.items() if row.get(key, 0.0) * sign < -1e-6)
+                out.append(f"{when}の{case}が、基本より{abs(gap):,.2f}百万円{word}（逆にした行：{wrong}）")
+    return "順番が逆：" + "。".join(out) if out else None
 
 
 def cases(data, y, n, options=None):
@@ -453,8 +511,8 @@ def _to_common(b, official, fc_done, landing):
     for qty, price, _, r, bq, bs, v in _lines(b, K_BASE).values():
         add(rest, qty, qty * price, bq, bs, v, r)
     diff = {name: math.fsum(rest[name]) - spread(math.fsum(closed[name])) for name in rest}
-    fx, more = (v[0] for v in _added(b, K_BASE))
-    extra = {**({"fx": fx} if b["settings"]["fx"] else {}), **({"more": more} if more else {})}
+    fx, more, deal, stock = (v[0] for v in _added(b, K_BASE))
+    extra = {**({"fx": fx} if b["settings"]["fx"] else {}), **({"more": more} if more else {}), "deal": deal, "stock": stock}      # rebate は率で計算した分の差のまま。率と契約の差は deal だけに入れる
     return {**extra, "official": official["official"], "actualize": b["actual"] - fc_done,
             "carry": spread(b["gap"]) - official["rest"], "once": -spread(b["x"]),
             "volume": diff["volume"] - spread(b["w"]), "price": diff["price"], "rebate": diff["rebate"],
@@ -462,7 +520,7 @@ def _to_common(b, official, fc_done, landing):
 
 
 def bridges(data, y, n, options=None):
-    """予算からの橋（3ケース）。年間予算 ＋ gap ＋ carry ＋ fx（着地に入れた為替の全部）＝ 着地。carry は、為替を除いた残りの月の差。n が3,6,9なら、公式見通しの橋と、公式見通しから基本の着地への橋も返す。"""
+    """予算からの橋（3ケース）。年間予算 ＋ gap ＋ carry ＋ fx（着地に入れた為替の全部）＋ deal ＋ stock ＝ 着地。carry は、ほかの行を除いた残りの月の差。n が3,6,9なら、公式見通しの橋と、公式見通しから基本の着地への橋も返す。"""
     _check(data, y, n)
     b = _prep(_inspect(data, y, n), options)
     common = _common(b)
@@ -471,7 +529,7 @@ def bridges(data, y, n, options=None):
                              "landing": common[case]["landing"], "short": b["budget"] - common[case]["landing"]}
                       for case in CASES}}
     for case, row in out["budget"].items():
-        for name, key in (("fx", "fx_in"), ("more", "more_in")):
+        for name, key in (("fx", "fx_in"), ("more", "more_in"), ("deal", "deal_in"), ("stock", "stock_in")):
             if key in common[case]:
                 row[name] = common[case][key]
                 row["carry"] -= row[name]
@@ -503,14 +561,15 @@ def previous(data, y, n, options=None):
         part["other"] = total - math.fsum([part["volume"], part["price"], part["rebate"], part["varcost"]])
         return part
 
-    def with_fx(part, fx):
-        """その他・未説明から、為替を分ける。"""
-        if b1["settings"]["fx"]:
-            part["fx"] = fx
-            part["other"] -= fx
+    def with_added(part, fx, deal, stock):
+        """その他・未説明から、為替・リベートの差・在庫の表の差を分ける。"""
+        for name, value in (*((("fx", fx),) if b1["settings"]["fx"] else ()), ("deal", deal), ("stock", stock)):
+            part[name] = value
+            part["other"] -= value
         return part
 
-    in0, in1 = _added(b0, K_BASE)[0][1], _added(b1, K_BASE)[0][1]
+    (in0, _, deal0, stock0), (in1, _, deal1, stock1) = ([v[1] for v in _added(x, K_BASE)] for x in (b0, b1))
+    change = lambda now, before: math.fsum(now[p] - before[p] for p in later)      # noqa: E731  残りの月の、今回 − 前回
 
     # 第n期：今回は実績に替える
     rows = []
@@ -522,10 +581,11 @@ def previous(data, y, n, options=None):
     extra = [b1["total"]("CONS", "ACT", ("REV_DED",), [n])]
     if b0["u_month"] == n:
         extra.append(b0["u_total"])
-    closed = split(actual_n - months0[n], rows, extra)
+    fx_n = 0.0
     if b1["settings"]["fx"]:                            # 新しく締めた月の実績に入っている為替 − 前回見込んだ為替
         import fx
-        closed = with_fx(closed, math.fsum(fx.past(b1["fx"]).values()) - math.fsum(fx.past(b0["fx"]).values()) - in0[n])
+        fx_n = (math.fsum(fx.past(b1["fx"]).values()) - math.fsum(fx.past(b0["fx"]).values()) - in0[n])
+    closed = with_added(split(actual_n - months0[n], rows, extra), fx_n, -deal0[n], -stock0[n])      # 契約と在庫の表で計算し直した差は、前回見込んだ額が実績に替わって消える
 
     # 第n+1〜12期
     rows = []
@@ -538,7 +598,7 @@ def previous(data, y, n, options=None):
         extra.append(b0["u_total"])
     if b1["u_month"] <= 12:
         extra.append(-b1["u_total"])
-    rest = with_fx(split(math.fsum(months1[p] - months0[p] for p in later), rows, extra), math.fsum(in1[p] - in0[p] for p in later))
+    rest = with_added(split(change(months1, months0), rows, extra), math.fsum(in1[p] - in0[p] for p in later), change(deal1, deal0), change(stock1, stock0))
 
     # 今の式：年間予算＋G＋G÷n×(12−n)×続く割合。割合は、以前からの月次報告のまま
     keep = _current().CARRY_BASE

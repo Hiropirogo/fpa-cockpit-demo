@@ -17,7 +17,7 @@ except Exception:  # noqa: BLE001
     facts = points = None
 
 HERE = Path(__file__).resolve().parent
-RULES = ("calc.py", "fx.py", "fx_table.json", "fx_check.py", "fx_fingerprint.json", "template.html", "deals.js", "deals_ui.js", "report.py", "metrics.py", "build_page.py", "intake.py", "narrative.py", "hypotheses.py", "points.py", "facts.py", "approvers.py")
+RULES = ("calc.py", "fx.py", "fx_table.json", "fx_check.py", "fx_fingerprint.json", "rebates.py", "shortfall.py", "talks.py", "template.html", "deals.js", "deals_ui.js", "report.py", "metrics.py", "build_page.py", "intake.py", "narrative.py", "hypotheses.py", "points.py", "facts.py", "approvers.py")
 BROKEN = {"label": "要点は出していません（要点の部品が読めません）", "lines": [], "hypotheses": [], "note": ""}
 
 

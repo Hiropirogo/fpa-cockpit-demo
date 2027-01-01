@@ -155,7 +155,7 @@ def _choose(notes, parts, record_path, out, sheet_path, year=2025, n=6, again=Fa
     if not points.names_ok(page):
         return "データの会社の番号か名前が、決められた対応表と違うので、AIには選ばせません。要点は出ません。会社の番号と名前を確かめてください。", False
     if not points.narrative.fixed(text, cards):
-        return "必ず出す3行（着地、営業利益、悪いほうと良いほうの着地）が作れないので、AIには選ばせません。要点は出ません。" + points.narrative.stopped(text, cards) + "。足りない勘定か、カードの異常を直してください。", False
+        return "必ず出す4行（着地、営業利益、悪いほうと良いほうの着地、2つの差と弱い所）が作れないので、AIには選ばせません。要点は出ません。" + points.narrative.stopped(text, cards) + "。足りない勘定か、カードの異常を直してください。", False
     close, data = [year, n], points.digest([text, cards])
     raw, logs = state(out), points.checked(points.proof(out), text, cards)
     notes.append(points.broken_note(logs))
@@ -230,7 +230,7 @@ def approve(parts, record_path, out, sheet_path, stamp, by) -> str:
             raise ValueError("AIの返事か選んだ内容が、AIの履歴にありません。" + points.broken_note(logs))
         now = points.bundle(page, cards, record)
         if min(len(points.narrative.fixed(text, cards)), len(now["lines"])) < points.narrative.MUST:
-            raise ValueError("必ず出す3行（着地、営業利益、悪いほうと良いほうの着地）が作れません。" + points.narrative.stopped(text, cards))
+            raise ValueError("必ず出す4行（着地、営業利益、悪いほうと良いほうの着地、2つの差と弱い所）が作れません。" + points.narrative.stopped(text, cards))
         if record["shown"] != {"lines": now["lines"], "hypotheses": now["hypotheses"]} or not record["stamp"] == points.digest(now):
             raise ValueError("要点の記録と、いまの数字・決まりから作った文が違います")
         if stamp != record["stamp"][:8]:

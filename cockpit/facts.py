@@ -12,7 +12,7 @@
 あいまい：取引先の差が同じ値のとき。→ payload の順。
 あいまい：単位が「ポイント」のときの direction の境目。→ % と同じ 0.05。
 あいまい：着地の式の中身は書かれていない。
-  → 共通の式は payload の bridge.budget の内訳（予算＋累計の差＋残りの月の影響）で説明し、
+  → 共通の式は payload の bridge.budget の内訳（予算＋累計の差＋残りの月の影響＋リベートと在庫を計算し直した差）で説明し、
     今の式は中身を書かない。
 あいまい：status の値の形が違うとき（state が3つの値以外、landing と official が
   真偽でない、factors が並びでない）。→ そろっていないとみなし ValueError。
@@ -29,6 +29,8 @@ KPI_RATE = (
 )
 YEN = "百万円"
 FX_RATES = {"USD": "1ドル", "CNY": "1元", "MXN": "1ペソ"}
+CARRY = "残りの月も続くと見込む差（着地に入れた額）"
+RULE_DIFFS = {"deal": "リベートを契約どおりに計算し直した差", "stock": "グループ内の売買を在庫の表で計算し直した差"}
 FX_MOVES = {"yen": "1ドルが1円の円安", "peso": "1ドルが1ペソのペソ安"}
 
 
@@ -68,8 +70,7 @@ def _status(payload):
 def _talks_method(payload):
     """再交渉の試算の式。対象は、残りの月の全部ではなく、これから交渉できる期間だけ。過ぎた月は、画面の期間の言葉から取る。"""
     passed = _get(payload, "periods", "by", "3000", "passed")
-    only = f"中国・メキシコは{passed}を除く。" if passed else ""
-    return f"取引先ごとの「これから交渉できる期間の売価不足（{only}基本ケースで残る分）× 取り戻す割合 ×（1 − 値引・リベートの割合）」の合計。不足がない取引先は0"
+    return FORMULA["talks"] + (f"。交渉できる期間は、中国・メキシコは{passed}を除く" if passed else "")
 
 
 def facts(payload):
@@ -194,11 +195,20 @@ def facts(payload):
         add_diff(f"営業利益の着地と年間予算の差・{case}（共通の式）", year, "年間予算", ("landing", "common", case, "landing"), ("bridge", "budget", "基本", "budget"),
                  YEN, f"{case}ケースの着地 − 年間予算。着地は、" + FORMULA["landing_case"], landing_hit)
 
+    # 10. 着地に入れた、会計の決まりの2つの差（基本ケース）。計算を切った着地（決まりの章がなく、どちらも0）では作らない
+    line = _get(payload, "bridge", "budget", "基本") or {}
+    if payload.get("rules") or line.get("deal") or line.get("stock"):
+        for key, name in RULE_DIFFS.items():
+            add(name, "連結", year, "計算し直す前", line.get(key), YEN, FORMULA[key], [f"bridge.budget.基本.{key}"], landing_hit)
+
+    # 11. 着地に入れた、このまま続く分（基本ケース）。必ず出す2行目に使う
+    add(CARRY, "連結", year, None, line.get("carry"), YEN, FORMULA["carry"], ["bridge.budget.基本.carry"], landing_hit)
+
     _keys(payload, cards)
     return cards
 
 
-COMPARE = {None: None, "予算": "plan", "前年": "prior", "年間予算": "budget", "公式フォーキャスト": "official", "前回の見込み": "previous", "基本ケース": "base", "予算レート": "rate"}
+COMPARE = {None: None, "予算": "plan", "前年": "prior", "年間予算": "budget", "公式フォーキャスト": "official", "前回の見込み": "previous", "基本ケース": "base", "予算レート": "rate", "計算し直す前": "before"}
 CASE_KEY = {"基本": "landing", "上振れ": "landing_up", "下振れ": "landing_down"}
 
 
@@ -245,6 +255,10 @@ def _meaning(payload, source):
         metric = f"rate_{rest[1].lower()}"
     elif first in {f"fx_in.sensitivity.{k}" for k in FX_MOVES} and not second:
         metric, compare = f"fx_{rest[1]}", "base"
+    elif first in {f"bridge.budget.基本.{k}" for k in RULE_DIFFS} and not second:
+        metric, compare = rest[-1], "before"
+    elif first == "bridge.budget.基本.carry" and not second:
+        metric = "carry"
     if metric is None:
         raise ValueError(source)
     return {"metric": metric, "subject": subject, "period": period, "compare": compare}, value - at(second[0]) if second else value

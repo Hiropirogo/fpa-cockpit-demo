@@ -5,7 +5,7 @@
 # あいまい：rel の値は型にかかわらず関係の検査で判定する。
 # あいまい：必須行と定型の比較は連結を使い、同じ鍵なら先のカードを使う。
 # あいまい：反対側は最大にも付け、順位の親は額を出さないので番号を含めない。
-# あいまい：正の不足額が「0円」になる場合も「わずかに届かない」とする。
+# 予算との差が50万円未満のときは、届く・届かないを言わず「ほぼ同じ」とする（budget_gap）。
 # あいまい：率と日数の水準の負号は丸める前の値で判定する。
 # あいまい：会社別の「そのほか」は文例より丸め前の差引計算を優先する。
 
@@ -21,8 +21,8 @@ from decimal import Decimal, ROUND_HALF_UP, localcontext
 from hypotheses import HYPOTHESES
 
 
-__version__ = "2026.12.29.3"
-MUST = 3        # プログラムが必ず出す行の数：着地見込みと予算、累計の営業利益と予算、悪いほうと良いほうの着地
+__version__ = "2026.12.31.1"
+MUST = 3        # プログラムが必ず出す行の数：着地見込みと予算、累計の営業利益と予算、悪いほうと良いほうの着地。リベートと在庫を計算し直した着地では、2つの差の行（rel が「差」）が1行増える
 
 _HALF = Decimal("0.5")
 _SMALL = Decimal("0.05")
@@ -58,6 +58,7 @@ _METRICS = {
     "landing_now": "着地見込み", "talks": "価格交渉の試算",
     "landing_fx": "残りの月の為替", "rate_usd": "1ドルのレート", "rate_cny": "1元のレート",
     "rate_mxn": "1ペソのレート", "fx_yen": "円安の感応度", "fx_peso": "ペソ安の感応度",
+    "carry": "残りの月も続くと見込む差", "deal": "リベートを契約どおりに計算し直した差", "stock": "グループ内の売買を在庫の表で計算し直した差",
 }
 _LANDING_NAME = "営業利益のランニングアウトルック（着地見込み）"      # 最初の1回だけ。2回目からは「着地見込み」
 _HYPOTHESIS_METRICS = {**_METRICS, "fx": "為替"}       # 仮説の一覧（本人が承認済み）での呼び名
@@ -65,17 +66,27 @@ _RATES = ("rate_usd", "rate_cny", "rate_mxn")
 # 感応度：動かし方と、変えない率
 _MOVES = {"fx_yen": ("1ドルが1円の円安", "ドルと、元・ペソの率"), "fx_peso": ("1ドルが1ペソのペソ安", "円とドルの率")}
 _FX_CARDS = {"landing_fx", *_RATES, *_MOVES}
+_RULE_CARDS = ("deal", "stock")       # 着地に入れた、会計の決まりの2つの差。文は、いつもプログラムが書く
+# 着地見込みの弱い所。印の名前は、画面のデータの rules.weak と同じ。文に必ず書くのは _WEAK_SAID の分で、AIには全部を渡す
+WEAK = {
+    "stock_guess": "在庫の数量は仮。", "no_transit": "輸送中の在庫は含まない。",
+    "miss_up": "会計の決まりを入れると、過去の外れの平均は大きくなる。",
+    "cpa": "公認会計士は未確認。",
+    "fifo": "在庫は、先に入れた順ではなく、平均で移す。", "loose_sale": "製品の付かない売上は、このまま続く分に入れたまま。",
+}
+_WEAK_SAID = ("stock_guess", "no_transit", "miss_up", "cpa")
+_MISS_WORDS = {"up": "大きくなる", "down": "小さくなる", "same": "ほとんど変わらない"}
 _PERIODS = {"ytd": "累計", "year": "年間"}
 _COMPARE = {
     None: "", "plan": "予算", "prior": "前年", "budget": "年間予算",
     "official": "公式フォーキャスト", "previous": "前回の見込み", "base": "基本ケース",
-    "rate": "予算レート",
+    "rate": "予算レート", "before": "計算し直す前",
 }
 _SUBJECT_NAMES = {
     "group": "連結", "1000": "日本", "2000": "米国", "3000": "中国",
     "4000": "メキシコ", "ADJ": "連結調整",
 }
-_NO_COMPARE = ("landing_up", "landing_down", "landing_now")
+_NO_COMPARE = ("landing_up", "landing_down", "landing_now", "carry", *_RULE_CARDS)      # carry は、必ず出す2行目にだけ、プログラムが書く
 _FACTORS = {"price", "volume", "fx", "material", "plant", "sga", "other", "unknown"}
 _COMPANIES = _SUBJECT_NAMES.keys() - {"group"}
 _FIELDS = {"id", "key", "parent", "value", "unit", "state"}
@@ -88,9 +99,10 @@ _GROUP_RULES = {
     "dso": ("ytd", {None: "日", "prior": "日"}),
     "landing": ("year", dict.fromkeys((None, "budget", "official", "previous"), "百万円")),
     **{m: ("year", {None: "百万円", "budget": "百万円"}) for m in ("landing_up", "landing_down")},
-    "landing_now": ("year", {None: "百万円"}),
+    "landing_now": ("year", {None: "百万円"}), "carry": ("year", {None: "百万円"}),
     **{m: ("year", {"base": "百万円"}) for m in ("talks", *_MOVES)},
     **{m: ("year", {None: "円"}) for m in _RATES},
+    **{m: ("year", {"before": "百万円"}) for m in _RULE_CARDS},
 }
 _COUNTS = {"比較": (1,), "最大": (1,), "次に大きい": (2,), "内訳": (3, 4)}
 _H_BY_ID = {h["id"]: h for h in HYPOTHESES}
@@ -112,15 +124,30 @@ def _rate_note(page):
         return None
     month, source, guess = info["month"], info["source"], info["estimated"]
     if source == "company":
-        return "見通しのレートは、会社が決めた率。"
+        return "レートは会社が決めた率。"
     if source != "market" or month is None and not guess:
         return None
     if month is None:
-        return "見通しのレートは、市場の平均をもとにした仮の値で、会社が決めた率ではない。"
+        return "レートは市場の平均をもとにした仮の値。"
     if not (isinstance(month, list) and len(month) == 2 and all(type(x) is int for x in month) and 1 <= month[1] <= 12):
         return None
-    text = f"見通しのレートは、{month[0]}年{month[1]}月の市場の平均で、会社が決めた率ではない。"
-    return text + "まだ市場のレートがない通貨は、仮の値。" if guess else text
+    text = f"今後の月は{month[1]}月の市場の平均。"
+    return text + "市場のレートがまだない通貨は、仮の値。" if guess else text
+
+
+def weak_lines(page, every=False):
+    """着地見込みの弱い所の文。every は、文に書かない分も全部。印の一覧がない・形が違うときは、隠さずに全部あるとみなす。"""
+    rules = page.get("rules")
+    rules = rules if isinstance(rules, dict) else {}
+    marks, miss = rules.get("weak"), rules.get("miss")
+    marks = marks if isinstance(marks, list) else list(WEAK)
+    out = []
+    for key in WEAK if every else _WEAK_SAID:
+        if key == "miss_up" and miss in _MISS_WORDS:      # 過去の外れの向きは、印ではなく数字で決める
+            out.append(WEAK[key].replace(_MISS_WORDS["up"], _MISS_WORDS[miss]))
+        elif key in marks:
+            out.append(WEAK[key])
+    return out
 
 
 def _sound(card, page):
@@ -458,6 +485,13 @@ def hypothesis_lines(page, cards, selection):
                 fact += "、0円" if rest == 0 else yen(rest, True) + "（ほぼ横ばい）"
             else:
                 fact += yen(rest, True) + ("（改善）" if rest > 0 else "（悪化）")
+        flow = (page.get("flow") or {}).get(key["subject"])
+        if h["id"] == "H15" and flow is not None:      # 回収の差は計算ずみの事実。生産量のためかどうかが、仮説
+            fact += "。このうち固定費の回収の差は" + ("、ほぼ0" if _dec(flow).copy_abs() < _HALF else yen(_dec(flow), True)) + "（計算ずみ。生産量によるものかが、確かめること）"
+        cut = page.get("rebate") or {}
+        if h["id"] == "H03" and cut.get(key["subject"]) is not None:      # 予算に入っていない値引・リベートは、条件が変わらなくても差になる
+            part = _dec(cut[key["subject"]])
+            fact += "。このうち値引・リベートは" + ("、ほぼ0" if part.copy_abs() < _HALF else yen(part, True)) + ("" if cut["planned"] else "（予算に入っていないので、条件が変わらなくても差になる。条件の変更もあったかが、確かめること）")
         result.append({
             "id": h["id"], "card": card["id"], "text": h["text"],
             "fact": fact, "ask": h["ask"], "doc": h["doc"],
@@ -499,6 +533,18 @@ def yen(v, sign):
     return large + "億円"
 
 
+def budget_gap(gap, name="予算"):
+    """予算との差の言い方。文・画面の要約・会議資料が、同じこの決まりを使う。gap は、着地 − 予算（百万円。プラスは上回る）。
+
+    0.5百万円（50万円）未満の差は、届く・届かないを言わず「ほぼ同じ」とする。
+    {"side": near（ほぼ同じ）｜short（届かない）｜over（上回る）, "amount": 差の大きさ, "head", "tail": 額の前と後ろの言葉（near は tail が空で、額を書かない）, "text": 全部をつないだ文}"""
+    gap = _dec(gap)
+    size = gap.copy_abs()
+    side = "near" if size < _HALF else "over" if gap > 0 else "short"
+    head, tail = {"near": (f"{name}とほぼ同じ", ""), "short": (f"{name}に", "届かない"), "over": (f"{name}を", "上回る")}[side]
+    return {"side": side, "amount": float(size), "head": head, "tail": tail, "text": head + (yen(gap, False) + tail if tail else "")}
+
+
 def _lookup(index, metric, period, compare, subject="group"):
     key = {"metric": metric, "subject": subject, "period": period, "compare": compare}
     return next(
@@ -509,30 +555,29 @@ def _lookup(index, metric, period, compare, subject="group"):
 
 def _talks_text(page, v):
     percent = _rounded(page["recover"], False, 2, 0)
-    start = f"全取引先で、これから交渉できる期間の売価不足の{percent}%を取り戻せた場合の試算は"
+    start = f"売価不足の{percent}%を取り戻す交渉の試算は"
+    basis = "（未合意、予算のレート）。"
     if v.copy_abs() < _HALF:
-        return start + "、ほぼ0（未合意、予算のレートで計算）。"
-    start += yen(v, True) + "（未合意、予算のレートで計算）。"
-    if _dec(page["base_gap"]) > Decimal("-0.5"):
-        return start + "基本の着地見込みは、もともと年間予算に届く。"
-    short = _dec(page["short_after"])
-    if short <= 0:
-        return start + "試算どおりなら、年間予算に届く計算になる。"
-    if short < _SMALL:
-        return start + "それでも年間予算にわずかに届かない。"
-    return start + f"それでも年間予算に{yen(short, False)}届かない。"
+        return start + "、ほぼ0" + basis
+    start += yen(v, True) + basis
+    base, after = budget_gap(page["base_gap"], "年間予算"), budget_gap(-_dec(page["short_after"]), "年間予算")
+    if base["side"] != "short":
+        return start + "基本の着地見込みは、もともと" + ("年間予算に届く。" if base["side"] == "over" else base["text"] + "。")
+    if after["side"] == "short":
+        return start + "それでも" + after["text"] + "。"
+    return start + "試算どおりなら、" + ("年間予算に届く計算になる。" if after["side"] == "over" else after["text"] + "になる計算。")
 
 
 def _fx_text(index, blocked, card, shown, used):
     """着地に入れた、残りの月の為替。合計の行には、会社別で一番大きい1つを足す（順位がはっきりするときだけ）。"""
     subject, v = card["key"]["subject"], card["value"]
     who = "" if subject == "group" else f"（{_fx_who(subject)}）"
-    text = f"着地見込みのうち、残りの月の為替の影響{who}は" + ("、ほぼない。" if v.copy_abs() < _HALF else yen(v, True) + "。")
+    text = f"着地に入れた為替（予算のレートとの差）{who}は" + ("、ほぼない。" if v.copy_abs() < _HALF else yen(v, True) + "。")
     top = _fx_top(index, blocked, card) if subject == "group" else None
     if top:
         shown.append(top)
         used.extend(c for c in index.values() if c["parent"] == card["id"])
-        text += ("会社別" if top["key"]["subject"] != "ADJ" else "内訳") + f"で最も大きいのは{_fx_who(top['key']['subject'])}の{yen(top['value'], True)}。"
+        text += ("会社別" if top["key"]["subject"] != "ADJ" else "内訳") + f"で最大は{_fx_who(top['key']['subject'])}の{yen(top['value'], True)}。"
     return text
 
 
@@ -565,9 +610,9 @@ def _compare_text(page, index, card, used, first=False):
              "dso": ("日", "日", "長い", "短い")}
     if m not in units and m not in ("op", "sales", "gross", "landing"):
         amount = "、ほぼない" if v.copy_abs() < _HALF else yen(v, True)
-        return f"営業利益と{target}の差のうち、{name}の影響は{amount}{_scope(m)}。"
+        return f"{_PERIODS[p]}の営業利益と{target}の差のうち、{name}の影響は{amount}{_scope(m)}。"
     start = (_LANDING_NAME if first else _METRICS[m]) + "は" if m == "landing" else f"{_PERIODS[p]}の{name}は"
-    level = _lookup(index, m, p, None, s)
+    level = None if m == "landing" and not first else _lookup(index, m, p, None, s)      # 着地の額は、1行目に出してある
     if level is None:
         start += "、"
     else:
@@ -580,7 +625,9 @@ def _compare_text(page, index, card, used, first=False):
         inside = _lookup(index, "landing_fx", "year", "rate") if m == "landing" else None
         if inside:
             used.append(inside)
-        start += ("（基本・共通の式、為替込み）。" if inside else "（基本・共通の式）。") if m == "landing" else "。"
+        ruled = [c for c in (_lookup(index, r, "year", "before") for r in _RULE_CARDS) if c] if m == "landing" else []
+        used.extend(ruled)
+        start += "（基本ケース）。" if m == "landing" else "。"
     if v.copy_abs() < (_SMALL if m in units else _HALF):
         return start + target + "とほぼ同じ。"
     if m in units:
@@ -593,7 +640,7 @@ def _family_title(parent):
     metric = parent["key"]["metric"]
     if metric == "landing_fx":
         return "着地見込みに入れた、残りの月の為替の影響"
-    return "営業利益と予算の差" if metric == "op" else _METRICS[metric] + "の影響"
+    return "累計の営業利益と予算の差" if metric == "op" else _METRICS[metric] + "の影響"
 
 
 def _child_name(parent, child):
@@ -608,16 +655,27 @@ def _range_text(down, up, worst, best):
     """必ず出す3行目。悪いほう（下振れ）と良いほう（上振れ）の着地と、年間予算との差。良いほうでも届かないときは、それを1文で言う。worst と best は、それぞれの着地 − 年間予算。"""
     level = lambda v: yen(v, v < 0)  # noqa: E731
 
-    def against(gap):
-        if gap.copy_abs() < _HALF:
-            return "予算とほぼ同じ"
-        return f"予算を{yen(gap, False)}上回る" if gap > 0 else f"予算に{yen(gap, False)}届かない"
+    against = lambda gap: budget_gap(gap)["text"]  # noqa: E731
 
     if best <= -_HALF and worst <= best:
-        return f"悪いほう（下振れ）なら{level(down)}、良いほう（上振れ）でも{level(up)}で、{against(best)}。"
+        return f"仮の前提を重ねた試算では、下振れ{level(down)}、上振れでも{level(up)}で、{against(best)}。"
     if worst >= _HALF and best >= worst:
-        return f"悪いほう（下振れ）でも{level(down)}で、{against(worst)}。良いほう（上振れ）なら{level(up)}。"
-    return f"悪いほう（下振れ）なら{level(down)}で、{against(worst)}。良いほう（上振れ）なら{level(up)}で、{against(best)}。"
+        return f"仮の前提を重ねた試算では、下振れでも{level(down)}で、{against(worst)}。上振れなら{level(up)}。"
+    return f"仮の前提を重ねた試算では、下振れ{level(down)}で、{against(worst)}。上振れ{level(up)}で、{against(best)}。"
+
+
+def _rules_text(page, deal, stock):
+    """プログラムが必ず出す4行目。着地に入れた2つの差と、弱い所。"""
+    def said(card):
+        v = card["value"]
+        return _METRICS[card["key"]["metric"]] + "は" + ("、ほぼ0" if v.copy_abs() < _HALF else yen(v, True))
+
+    return f"着地見込みのうち、{said(deal)}、{said(stock)}。" + "".join(weak_lines(page))
+
+
+def must_count(rows):
+    """要点のうち、プログラムが必ず出した行の数。残りは、AIが選んだ行か、定型文の行。"""
+    return MUST + any(row["rel"] == "差" for row in rows)
 
 
 def _parts_text(parent, missing, shown):
@@ -642,6 +700,16 @@ def _other_side(index, first):
         return []
     top = opposite[0]["value"].copy_abs()
     return [c for c in opposite if _difference(top, c["value"].copy_abs()) < _HALF]
+
+
+def _once_text(page, shown):
+    """要因の順位に、連結の工場の費用が出たとき、一度だけの分（標準原価の改定）と、除いた額を続ける。仮説は会議資料に出ないため。"""
+    plant = next((c for c in shown if c["key"]["metric"] == "plant" and c["key"]["subject"] == "group"), None)
+    once = _once(page, plant) if plant else None
+    if once is None or once.copy_abs() < _HALF:
+        return ""
+    rest = _difference(plant["value"], once)
+    return f"工場の費用のうち{yen(once, True)}は、標準原価の改定の一時的な影響（除くと" + ("、ほぼ0" if rest.copy_abs() < _HALF else yen(rest, True)) + "）。"
 
 
 def _rank_text(index, parent, missing, shown):
@@ -711,6 +779,10 @@ def stopped(page, cards):
     counted = page.get("fx") is not None or any((_meaning(c) or ("",))[0] in _FX_CARDS for c in cards)
     if counted and not _lookup(index, "landing_fx", "year", "rate"):
         return "着地に為替を入れているのに、「残りの月の為替」の合計のカードが使えません"
+    ruled = page.get("rules") is not None or any((_meaning(c) or ("",))[0] in _RULE_CARDS for c in cards)
+    for metric in _RULE_CARDS if ruled else ():
+        if not _lookup(index, metric, "year", "before"):
+            return f"「{_METRICS[metric]}」のカードがないか、異常です"
     return ""
 
 
@@ -730,7 +802,9 @@ def lines(page, cards, selection):
     paired = {row["cards"][0] for row in chosen if row["rel"] == "次に大きい"}
     compared = set()
     output = []
-    for row in [_selection_line("比較", landing), _selection_line("比較", op), _selection_line("幅", down, up, worst, best), *chosen]:
+    ruled = [c for c in (_lookup(index, m, "year", "before") for m in _RULE_CARDS) if c]      # 2枚ともあるか、1枚もないか（stopped で確かめた）
+    must = [_selection_line("比較", landing), _selection_line("比較", op), _selection_line("幅", down, up, worst, best), *([_selection_line("差", *ruled)] if ruled else [])]
+    for row in [*must, *chosen]:
         rel, ids = row["rel"], row["cards"]
         if rel == "最大" and ids[0] in paired:
             continue
@@ -747,9 +821,17 @@ def lines(page, cards, selection):
                 text = _move_text(shown[0])
             else:
                 text = _compare_text(page, index, shown[0], used, not output)
+                more = _lookup(index, "carry", "year", None) if len(output) == 1 and metric == "op" else None
+                if more:                    # 累計の差が、なぜ年間の差まで広がるか
+                    shown.append(more)
+                    used.append(more)
+                    text += _METRICS["carry"] + "は" + ("、ほぼ0。" if more["value"].copy_abs() < _HALF else yen(more["value"], True) + "。")
         elif rel == "幅":                   # プログラムだけが作る行
-            used = [*shown, *(c for c in (_lookup(index, "landing_fx", "year", "rate"),) if c)]
+            used = [*shown, *(c for c in (_lookup(index, "landing_fx", "year", "rate"),) if c), *ruled]
             text = _range_text(*(c["value"] for c in shown))
+        elif rel == "差":                   # プログラムだけが作る行
+            used = shown
+            text = _rules_text(page, *shown)
         else:
             parent_id = ids[0] if rel == "内訳" else shown[0].get("parent")
             if parent_id not in index or parent_id in blocked:
@@ -763,7 +845,7 @@ def lines(page, cards, selection):
             if rel == "内訳":
                 text = _parts_text(parent, missing, shown)
             else:
-                text = _rank_text(index, parent, missing, shown)
+                text = _rank_text(index, parent, missing, shown) + _once_text(page, shown)
         if any(c["state"] == "仮" for c in used):
             text = "仮：" + text
         output.append({"text": text, **_selection_line(rel, *shown)})
@@ -799,7 +881,7 @@ def fixed(page, cards):
     prior = _lookup(index, "op", "ytd", "prior")
     talks = next((c for c in index.values() if c["key"]["metric"] == "talks"
                   and c["key"]["compare"] is not None), None)
-    for c in (prior, _lookup(index, "landing_fx", "year", "rate"), talks):
+    for c in (talks, prior, _lookup(index, "landing_fx", "year", "rate")):      # 入りきらない月は後ろからノートへ回るので、打ち手を先に置く
         if c:
             rows.append(_selection_line("比較", c))
     return lines(page, cards, {"lines": rows})

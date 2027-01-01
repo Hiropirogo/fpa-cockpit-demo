@@ -8,6 +8,8 @@ import json
 import math
 import os
 import re
+import shutil
+import tempfile
 from typing import NamedTuple
 import zipfile
 
@@ -25,12 +27,15 @@ from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.oxml.ns import qn
 from pptx.util import Emu, Inches, Pt
 
+import narrative
+
 FONT, PITCH = "Meiryo", 1.2                # 行の間隔は、文字の大きさの1.2倍
 TEXT, SUB, NEG, POS, LEVEL, LINE, SOFT, WHITE = (RGBColor.from_string(c) for c in ("1A1F26", "46515E", "9C3524", "17635A", "5A6878", "C3CAD3", "E8EBEF", "FFFFFF"))
 CASES = ("基本", "上振れ", "下振れ")
+DEAL, STOCK = "リベートを契約どおりに計算し直した差", "グループ内の売買を在庫の表で計算し直した差"      # 着地に足す2つの差（付録F1）
 BRIDGE = (("actualize", "締めた月を実績に置き換える"), ("carry", "未達の続き方の違い"), ("once", "一度だけの費用を続けない"),
-          ("volume", "計算方法の違い：数量"), ("price", "計算方法の違い：単価"), ("rebate", "計算方法の違い：リベート"), ("fx", "為替"))
-SPLIT = (("volume", "数量"), ("price", "売価"), ("rebate", "値引・リベート"), ("varcost", "変動費"), ("fx", "為替"), ("other", "その他・未説明"), ("total", "合計"))
+          ("volume", "計算方法の違い：数量"), ("price", "計算方法の違い：単価"), ("rebate", "計算方法の違い：リベート"), ("fx", "為替"), ("deal", DEAL), ("stock", STOCK))
+SPLIT = (("volume", "数量"), ("price", "売価"), ("rebate", "値引・リベート"), ("varcost", "変動費"), ("fx", "為替"), ("deal", DEAL), ("stock", STOCK), ("other", "その他・未説明"), ("total", "合計"))
 KPI = (("sales", "売上高"), ("gross", "売上総利益"), ("op", "営業利益"), ("material_rate", "材料費率（%）"), ("dso", "売掛金の回転日数（日）"))
 ACCOUNT = {"REV_EXT": "外部売上", "REV_IC": "グループ内売上", "REV_DED": "値引・リベート", "C_STD": "標準原価", "C_VAR": "原価差異", "C_MFG": "工場の費用", "S_PERS": "販管費（人件費）",
            "S_DEP": "販管費（償却費）", "S_FRT": "運賃", "S_WAR": "保証費", "S_OTH": "販管費（その他）"}
@@ -61,6 +66,24 @@ def _q(v: float, shift: int = 0, digits: int = 1) -> Decimal:
 
 def small(v: float) -> bool:
     return abs(v) < 0.5
+
+
+def _weak(page, notes):
+    """弱い所の文。画面のデータの印（rules.weak）の順に、資料の言葉にする。"""
+    rules = page.get("rules") or {}
+    words = {"stock_guess": "在庫の数量は、実際の記録ではなく仮の数字", "no_transit": "輸送中（運んでいる途中）の在庫は含まない",
+             "cpa": "会計の決まりは、公認会計士が未確認", "fifo": "在庫は平均で移す計算。数量が合わない分の差が残る", "loose_sale": "製品の付かない売上は、続く差に入れたまま"}
+    out = []
+    for key in rules.get("weak") or []:
+        if key == "miss_up":
+            m = rules["misses"]
+            old, new = (m[k]["all"] for k in ("before", "after"))
+            shown = [notes.add(f"rules.misses.{k}.all", m[k]["all"], "num2", f"{_q(m[k]['all'], 0, 2)}億円") for k in ("before", "after")]
+            end = "と変わらない" if _q(old, 0, 2) == _q(new, 0, 2) else "と大きくなる" if new > old else "と小さくなる"
+            out.append(f"過去{notes.count('rules.misses.count', m['count'], '回')}の外れの平均は{shown[0]}→{shown[1]}{end}")
+        elif key in words:
+            out.append(words[key])
+    return out
 
 
 def money(v: float, sign: bool = False, million: bool = False) -> tuple[str, str]:
@@ -146,6 +169,9 @@ class Notes:
                 near = [*map(pair, own[:2]), *((f"bridge.budget.{c}.short", kit["page"]["bridge"]["budget"][c]["short"]) for c in ("下振れ", "上振れ"))]
             elif any(word in line["text"] for word in ("一番大きい", "ほぼ同じ大きさ")):      # 順位：示したカード、同じ家族
                 near = [*map(pair, own), *(pair(x) for x in family if x not in own and x["key"]["metric"] != "unknown")]
+                if "標準原価の改定の一時的な影響" in line["text"]:      # 文の終わりに続けた、工場の費用の一度だけの分と、除いた額
+                    once = kit["page"]["once"]["total"]
+                    near += [("once.total", once), ("一度だけを除いた工場の費用（計）", next(f for f in kit["page"]["factors"] if f["key"] == "plant")["total"] - once)]
             else:                                           # 比較：数字が2つなら、1つ目は実績や着地そのもの、2つ目は差
                 near = [pair(x) for c in own for x in cards.values() if x["key"] == {**c["key"], "compare": None}] if len(found) > 1 or "とほぼ同じ" in line["text"] else []
                 near += [("page.talks.recover×100", float(Decimal(repr(kit["page"]["talks"]["recover"])) * 100))] if own and own[0]["key"]["metric"] == "talks" else []
@@ -153,8 +179,8 @@ class Notes:
             for place, (number, unit, word) in enumerate(found):
                 kind, shift = {"億円": ("oku1", 2), "百万円": ("mil1", 0), "円": ("mil1", 0), "日": ("days1", 0)}.get(unit, ("pct1", 0))
                 size, sign = Decimal(number.lstrip("−＋ほぼ")), number[0]
-                if place == before and unsent and not children:
-                    near = list(unsent)
+                if place == before and unsent and not children:      # この言葉のあとに、工場の費用の一度だけの分が続くことがある
+                    near = [*unsent, *(x for x in near if x[0] == "once.total" or x[0].startswith("一度だけを除いた"))]
                 hit = next((x for x in near if abs(_q(x[1], shift)) == size and (sign not in "−＋" or (x[1] < 0) == (sign == "−"))), None)
                 if hit:
                     near.remove(hit)                        # 同じ値を2回使わない（出てくる順に役割が決まる）
@@ -166,6 +192,9 @@ class Notes:
                 c, month = next((x for x in near if _ym(x[1]) == _ym(m[0])), near[0] if near else (None, None))
                 if month:
                     self.month(f"fx_in.rates.{c}.month", month)
+            for c in own:                                   # 必ず出す2行目と4行目の、表示して0の差。「ほぼ0」には単位が付かない
+                if c["key"]["metric"] in ("carry", "deal", "stock") and abs(c["value"]) < 0.5:
+                    self.add(f"calc:要点（{c['id']}）", c["value"], "oku2", "差は、ほぼ0")
             if "試算は、ほぼ0" in line["text"]:
                 self.add("talks.effect", kit["page"]["talks"]["effect"], "oku2", "試算は、ほぼ0")
 
@@ -538,10 +567,20 @@ def _fx_slide(deck, notes, names, page, fx, mark):
     # 下：入れる前と後
     a, b = fx.before["基本"], fx.after["基本"]
     deck.box(0.5, 5.86, 12.33, 0.46, SOFT)
-    deck.text(0.65, 5.86, 12.0, 0.46, [[["ランニングアウトルック（着地見込み）　為替を入れる前 ", 14], [notes.money(a.path, a.value), 18, TEXT, True], ["　→　入れた後 ", 14], [notes.money(b.path, b.value), 18, TEXT, True]]], 14, anchor=MSO_ANCHOR.MIDDLE)
+    line = page["bridge"]["budget"]["基本"]
+    if "deal" in line:                                       # 為替のあとに、2つの差を足すと着地になる
+        flow = [["為替を入れる前 ", 13], [notes.money(a.path, a.value), 16, TEXT, True]]
+        for word, path, value in (("為替", total.path, total.value), ("リベートの直し", "bridge.budget.基本.deal", line["deal"]), ("在庫の直し", "bridge.budget.基本.stock", line["stock"])):
+            flow += [[f" → {word} ", 13], [notes.money(path, value, True), 16, TEXT, True]]
+        flow += [[" → 着地見込み ", 13], [notes.money("landing.common.基本.landing", page["landing"]["common"]["基本"]["landing"]), 18, TEXT, True]]
+    else:
+        flow = [["ランニングアウトルック（着地見込み）　為替を入れる前 ", 14], [notes.money(a.path, a.value), 18, TEXT, True], ["　→　入れた後 ", 14], [notes.money(b.path, b.value), 18, TEXT, True]]
+    deck.text(0.65, 5.86, 12.0, 0.46, [flow], 14, anchor=MSO_ANCHOR.MIDDLE)
     deck.text(0.5, 6.38, 12.33, 0.62, [*([[["知らせ：" + "、".join(dict.fromkeys(f"{x['name']}の{x['kind']}" for x in fx.notices[:2])) + ("など" if len(fx.notices) > 2 else "") + "は、データが足りず、代わりの方法で計算した。中身はExcelの「為替」のシート", 12, NEG, True]]] if fx.notices else []),
-                                      "色を付けた列は、影響がいちばん大きい会社。" + ("ごく小さい棒は、見えるように最小の長さで描いた（金額に比例しない）。" if tiny else ""),
-                                      "費用は会社の通貨とみなした（材料の元の通貨は未確認）。為替予約は含まない。締めた月の「為替」の要因とは別のもの。"], 13, SUB)
+                                      *(["色を付けた列は影響が最大の会社。" + ("小さい棒は最小の長さ。" if tiny else "") + "表の為替は、リベートと在庫の直しの分を含まない。",
+                                         "費用は会社の通貨とみなした（材料の元の通貨は未確認）。為替予約は含まない。締めた月の「為替」の要因とは別。"] if "deal" in line else
+                                        ["色を付けた列は、影響がいちばん大きい会社。" + ("ごく小さい棒は、見えるように最小の長さで描いた（金額に比例しない）。" if tiny else ""),
+                                         "費用は会社の通貨とみなした（材料の元の通貨は未確認）。為替予約は含まない。締めた月の「為替」の要因とは別のもの。"])], 13, SUB)
 
 
 def _fx_rates_slide(deck, notes, names, page, fx, mark):
@@ -589,7 +628,10 @@ def _fx_rates_slide(deck, notes, names, page, fx, mark):
         for k, ja in (("before", "為替を入れる前"), ("after", "為替を入れた後")):
             x = fx.miss[k]["all"]
             table.append([ja, *(notes.add(x[c].path, x[c].value, "num2", f"{_q(x[c].value, 0, 2)}億円") for c in ("whole", "each")), notes.add(x["offset"].path, x["offset"].value, "pct1", f"{_q(x['offset'].value)}%")])
-        deck.table(0.5, 4.97, [2.2, 1.6, 2.4, 2.8], table, 14, 0.36)
+        now = ((page.get("rules") or {}).get("misses") or {}).get("after")      # 今の着地（リベートと在庫も直した後）の外れ。会社ごとには出していない
+        if now:
+            table.append(["リベート・在庫も直す", notes.add("rules.misses.after.all", now["all"], "num2", f"{_q(now['all'], 0, 2)}億円"), "出していない", "出していない"])
+        deck.table(0.5, 4.97, [2.2, 1.6, 2.4, 2.8], table, 14, 0.32 if now else 0.36)
         one, two = (fx.miss[k]["all"] for k in ("before", "after"))
         if two["each"].value < one["each"].value and two["whole"].value > one["whole"].value:
             deck.text(9.8, 4.97, 3.03, 1.2, ["会社ごとの外れの合計は小さくなった。会社どうしの打ち消しが減ったので、連結全体の外れは大きくなった。"], 12)
@@ -601,6 +643,14 @@ def _fx_rates_slide(deck, notes, names, page, fx, mark):
 # ---------------------------------------------------------------- リスクと機会
 SHARE, SHARE_ITEM = 100, "calc:ro.big.share×100"        # 占める割合は、画面のデータでは 0〜1
 NO_BAKED = "すでに起きていて、基本の着地に入っているもの：工場の費用の内訳が未提出のため、出していない"      # ro.baked がないとき。2枚目・ノート・Excelで同じ文
+
+
+def _beside(page, notes, write=False):
+    """着地の橋のとなりに置く参考の額。write のときだけ、数字を一覧に載せて文にする。リベートか在庫を入れていない版では、空。"""
+    rules = page.get("rules") or {}
+    if not (rules.get("deal") and rules.get("stock")):
+        return []
+    return ["参考"] if not write else [f"参考（着地に足さない）：今年度のリベートの総額{notes.money('rules.deal.year_total', rules['deal']['year_total'])}、グループ内の利益の消去だけで{notes.money('rules.stock.elimination', rules['stock']['elimination'], True)}。"]
 
 
 def _ro_reason(page):
@@ -641,19 +691,20 @@ def _ro_slide(deck, notes, names, page, mark):
         deck.text(0.5, 1.7, 12.33, 0.5, [_ro_reason(page)], 16)
         return
     vs, base = extra["landing_vs_budget"], extra["landing_vs_base"]
+    short = {c: narrative.budget_gap(vs[c])["side"] for c in CASES}          # vs は 着地−予算。near＝ほぼ同じ／short＝届かない／over＝上回る
     far = lambda c, word="": notes.money(f"derived.landing_vs_budget.{c}", vs[c], absolute=True, way=("上回る", "届かない") if word in ("上回る", "届かない") else None) + word  # noqa: E731     word は、向きの照合もする
-    if small(vs["上振れ"]):
+    if short["上振れ"] == "near":
         title = f"良いほうに動いて、やっと予算とほぼ同じ。悪いほうなら、予算に{far('下振れ', '届かない')}"
-    elif vs["上振れ"] < 0:
+    elif short["上振れ"] == "short":
         title = f"良いほうに動いても、予算に{far('上振れ', '届かない')}。悪いほうなら、不足は{far('下振れ')}"
-    elif small(vs["下振れ"]) or vs["下振れ"] > 0:
-        title = "悪いほうに動いても、予算" + ("とほぼ同じ" if small(vs["下振れ"]) else f"を{far('下振れ', '上回る')}")
+    elif short["下振れ"] != "short":
+        title = "悪いほうに動いても、予算" + ("とほぼ同じ" if short["下振れ"] == "near" else f"を{far('下振れ', '上回る')}")
     else:
         title = f"悪いほうなら予算に{far('下振れ')}届かず、良いほうなら{far('上振れ', '上回る')}"
     deck.page(mark + title)
     # 3つの着地
     third = 4.03
-    gap = lambda c: "予算とほぼ同じ" if small(vs[c]) else f"予算に{far(c)}{'不足' if vs[c] < 0 else '超過'}"  # noqa: E731
+    gap = lambda c: "予算とほぼ同じ" if short[c] == "near" else f"予算に{far(c)}{'不足' if short[c] == 'short' else '超過'}"  # noqa: E731
     for i, (key, c, word, color) in enumerate((("down", "下振れ", "悪いほう（下振れケース）", NEG), ("base", "基本", "基本の着地", LEVEL), ("up", "上振れ", "良いほう（上振れケース）", POS))):
         x = 0.5 + i * (third + 0.12)
         deck.box(x, 1.42, third, 0.6, None, LINE)
@@ -662,8 +713,13 @@ def _ro_slide(deck, notes, names, page, mark):
         more = [f"予算は{notes.money('ro.budget', ro['budget'])}"] if c == "基本" else [f"基本から{notes.money(f'derived.landing_vs_base.{c}', base[c], True)}"]
         deck.text(x + 2.1, 1.47, third - 2.2, 0.54, [*more, gap(c)], 12, SUB, align=PP_ALIGN.RIGHT, anchor=MSO_ANCHOR.MIDDLE)
     # リスクと機会の表。全部の行を出す
-    most = max(len(ro["risks"]), len(ro["chances"]), 1)
-    row_h = min(0.415, 2.1 / most)
+    tiny = [(side, i) for side in ("risks", "chances") for i, r in enumerate(ro[side]) if abs(r["effect"]) < 5 and r["id"] != "talks"]      # 0.05億円未満の行
+    kept = {side: [i for i in range(len(ro[side])) if (side, i) not in tiny] for side in ("risks", "chances")}
+    if not (tiny and len(kept["chances"]) <= 4 and max(map(len, kept.values()))):      # 右の表の下に空きがないときは、表に残す
+        tiny, kept = [], {side: list(range(len(ro[side]))) for side in kept}
+    most = max(*map(len, kept.values()), 1)
+    row_h = min(0.415, max(0.372, 2.1 / most))                # 11ポイント2行が入る高さより、低くしない
+    down = max(0.0, 2.35 + 0.28 + most * row_h - 4.72)         # 行が多い締めは、下の3つの段を、その分だけ下げる
     wide = {side: 1.41 if any(len(r["odds"]) > 4 for r in ro[side]) else 1.05 for side in ("risks", "chances")}      # 「過去は五分五分」が1行に入る幅
     if wide["risks"] == wide["chances"]:
         wide = dict.fromkeys(wide, 1.22)
@@ -673,15 +729,18 @@ def _ro_slide(deck, notes, names, page, mark):
             deck.text(x, 2.45, 5.8, 0.4, ["当てはまるものはない"], 13)
             continue
         table = [["何が起きたら", "影響", "着地", [["起こりやすさ", 11, TEXT, True]]]]
-        for i, r in enumerate(ro[side]):
-            where = f"ro.{side}[{i}]."
+        for i in kept[side]:
+            r, where = ro[side][i], f"ro.{side}[{i}]."
             notes.said(where + "name", r["name"], page)
             name, mark_, width = r["name"].partition("（") if r["id"] in ("peso", "keep") else (r["name"], "", "")      # 名前のかっこ（18.5→17.5、一度だけの費用を除く）は、2行目の頭に置く
             table.append([[[name, 11, TEXT, True], [mark_ + width + notes.said(where + "when", r["when"], page).partition("（")[0] + ("。予算のレート" if r["id"] == "talks" else "") + ("。自分たちで動かせる" if r["own"] else ""), 11, SUB, False]],
                           (notes.money(where + "effect", r["effect"], True), NEG if r["effect"] < 0 else POS), notes.money(where + "landing", r["landing"]), [[notes.said(where + "odds", r["odds"], page), 13 if len(r["odds"]) <= 8 else 11, TEXT, len(r["odds"]) <= 8]]])
         deck.table(x, 2.35, [2.9, 1.0, 0.96, wide[side]], table, 12, row_h, left=(3,), head=0.28)
+    if tiny:
+        said = "。".join(notes.said(f"ro.{side}[{i}].name", ro[side][i]["name"], page) + "　" + notes.money(f"ro.{side}[{i}].effect", ro[side][i]["effect"], True) for side, i in tiny)
+        deck.text(0.5 + 4.86 + wide["risks"] + 0.15, 2.35 + 0.28 + 0.415 * len(kept["chances"]) + 0.19, 4.86 + wide["chances"], 0.2, [[["小さいリスク：" if all(side == "risks" for side, _ in tiny) else "ほかに、", 11, TEXT, True], [said, 11, SUB]]], 11)
     # 取引先を失う場合
-    big, top = ro.get("big"), 4.76
+    big, top = ro.get("big"), 4.76 + down
     deck.box(0.5, top, 12.33, 0.72, SOFT)
     deck.box(0.5, top, 0.06, 0.72, NEG)
     if big:
@@ -694,11 +753,11 @@ def _ro_slide(deck, notes, names, page, mark):
     if baked:
         who = [e for e in (*WHO[:4], "ADJ") if e in baked["by"] and not small(baked["by"][e])]
         each = "（" + "、".join(names[e] + notes.money(f"ro.baked.by.{e}", baked["by"][e], True) for e in who) + "）。" if who else ""
-        deck.text(0.5, 5.54, 12.33, 0.44, [[["すでに起きていて、基本の着地に入っているもの：" + baked["name"] + " ", 13, TEXT, True], [notes.money("ro.baked.total", baked["total"], True), 13, NEG if baked["total"] < 0 else POS, True]],
+        deck.text(0.5, 5.54 + down, 12.33, 0.44, [[["すでに起きていて、基本の着地に入っているもの：" + baked["name"] + " ", 13, TEXT, True], [notes.money("ro.baked.total", baked["total"], True), 13, NEG if baked["total"] < 0 else POS, True]],
                                            [[each + "原因が生産量かは未確認。根拠と次にやることは、ノートとExcel。", 13]]], 13)
     else:
-        deck.text(0.5, 5.54, 12.33, 0.44, [NO_BAKED], 13)
-    deck.text(0.5, 6.03, 12.33, 0.95, ["".join(notes.said(f"ro.notes[{i}]", x, page) for i, x in enumerate(ro["notes"])) + _ro_passed(ro)], 13)
+        deck.text(0.5, 5.54 + down, 12.33, 0.44, [NO_BAKED], 13)
+    deck.text(0.5, 6.03 + down, 12.33, 0.95 - down, ["".join(notes.said(f"ro.notes[{i}]", x, page) for i, x in enumerate(ro["notes"])) + _ro_passed(ro)], 13)
     deck.slide.notes_slide.notes_text_frame.text = "\n".join(_ro_note(page))
     for j, line in enumerate(_ro_said(page), 1):            # ノートの数字も、段落の番号と元の値を付けて一覧に載せる
         for path, text in (part for part in line if not isinstance(part, str)):
@@ -720,7 +779,8 @@ def _slides(kit, notes):
     # 1 着地
     begin()
     short = b["short"]
-    title = f"{mark(land)}{OUTLOOK}（着地見込み）は{notes.money(B + 'landing', b['landing'])}。予算" + ("とほぼ同じ" if small(short) else f"に{notes.money(B + 'short', short, way=SHORT)}届かない" if short > 0 else f"を{notes.money(B + 'short', short, absolute=True, way=SHORT)}上回る")
+    side_ = narrative.budget_gap(-short)["side"]                     # short は 予算−着地
+    title = f"{mark(land)}{OUTLOOK}（着地見込み）は{notes.money(B + 'landing', b['landing'])}。予算" + ("とほぼ同じ" if side_ == "near" else f"に{notes.money(B + 'short', short, way=SHORT)}届かない" if side_ == "short" else f"を{notes.money(B + 'short', short, absolute=True, way=SHORT)}上回る")
     deck.page(title)
     deck.text(0.5, 1.5, 4.6, 0.3, ["年間の営業利益の着地見込み"], 14, SUB, True)
     deck.text(0.5, 1.8, 4.6, 0.95, [[[notes.money("landing.common.基本.landing", common["基本"]["landing"]), 44, TEXT, True], ["　基本ケース", 14, SUB]]], 14)
@@ -739,24 +799,48 @@ def _slides(kit, notes):
             lines[1] = [["公式との差：" + "、".join(c + notes.money(f"derived.landing_vs_official.{c}", gaps[c], True) for c in CASES), 11]]
     else:
         lines = [f"年間予算 {notes.money(B + 'budget', b['budget'])}", page["meta"].get("official_note") or f"この月は、{FORECAST}の版がない"]
-    moved = b.get("fx", 0.0)
-    if short >= 0.5 and b["gap"] < 0 and b["carry"] < 0 and moved <= 0:
-        deck.text(5.6, 4.15 if fx else 4.66, 7.23, 0.28, [f"不足{notes.money(B + 'short', short)}＝既に出た{'' if fx else '不足'}{notes.money(B + 'gap', b['gap'], absolute=True)}＋このまま続く{'分' if fx else '不足'}{notes.money(B + 'carry', b['carry'], absolute=True)}" + (f"＋為替{notes.money(B + 'fx', moved, absolute=True)}" if moved else "")], 14, bold=True)
+    moved, more = b.get("fx", 0.0), [(k, ja, short_ja) for k, ja, short_ja in (("deal", DEAL, "リベートの直し"), ("stock", STOCK, "在庫の直し")) if k in b]
+    if side_ == "short" and b["gap"] < 0 and b["carry"] < 0 and (more or moved <= 0):
+        line = [f"不足{notes.money(B + 'short', short)}＝既に出た{'' if fx else '不足'}{notes.money(B + 'gap', b['gap'], absolute=True)}＋このまま続く{'分' if fx else '不足'}{notes.money(B + 'carry', b['carry'], absolute=True)}"]
+        for k, word in ([("fx", "為替")] if fx else []) + [(k, x) for k, _, x in more]:      # 不足を増やすものは＋、減らすものは−
+            if b.get(k):
+                line.append(("\v" if k == next((x for x, _, _ in more if b.get(x)), None) else "") + f"{'＋' if b[k] < 0 else '−'}{word}{notes.money(B + k, b[k], absolute=True)}")
+        deck.text(5.6, (3.88 if fx else 4.3) if more else (4.15 if fx else 4.66), 7.23, 0.56 if more else 0.28, ["".join(line)], 14, bold=True)
     band = page["keep"]["band"]
     pairs = [(notes.percent(f"keep.band.rates[{i}]", rate), _rate_row(page, rate)[0], _rate_row(page, rate)[1]["landing"]) for i, rate in enumerate(band["rates"])]      # 割合と着地を、1組ずつ並べる
     lines += [f"着地は、続く割合が{'、'.join(f'{rate}なら' + notes.money(f'keep.rows[{j}].landing', landing) for rate, j, landing in pairs)}。{BAND_WORDS[band['all']]}（上振れ・下振れとは別の幅）"]
     deck.text(0.5, 3.69 if fx else 3.92, 5.08, 1.08, lines, 12)
-    left = "予算との差" if small(short) else "まだ埋まらない額" if short > 0 else "予算を上回る額"
-    cell = notes.column([b["budget"], b["gap"], b["carry"], *([b["fx"]] if fx else []), b["landing"], *([] if small(short) else [short])])
-    deck.bars(5.6, 1.8, 7.23, 2.3 if fx else 2.75, [["予算", b["budget"], "level", cell(B + "budget", b["budget"])], ["既に出た差", b["gap"], "delta", cell(B + "gap", b["gap"], True)],
-                                     ["このまま続く分", b["carry"], "delta", cell(B + "carry", b["carry"], True)], *([["為替", b["fx"], "delta", cell(B + "fx", b["fx"], True)]] if fx else []), ["着地", b["landing"], "level", cell(B + "landing", b["landing"])],
-                                     [left, short, "rest", "ほぼ同じ" if small(short) else cell(B + "short", short, absolute=True)]], label=1.8)
-    deck.text(5.6, 1.5, 7.23, 0.3, ["予算までの橋（基本ケース" + ("。ごく小さい棒は最小の長さで描いた" if deck.tiny else "") + "）"], 14, SUB, True)
+    left = "予算との差" if side_ == "near" else "まだ埋まらない額" if side_ == "short" else "予算を上回る額"
+    cell = notes.column([b["budget"], b["gap"], b["carry"], *([b["fx"]] if fx else []), *(b[k] for k, _, _ in more), b["landing"], *([] if side_ == "near" else [short])])
+    height = (2.02 if fx else 2.42) if more else (2.3 if fx else 2.75)
+    deck.bars(5.6, 1.8, 7.23, height, [["予算", b["budget"], "level", cell(B + "budget", b["budget"])], ["既に出た差", b["gap"], "delta", cell(B + "gap", b["gap"], True)],
+                                  ["このまま続く分", b["carry"], "delta", cell(B + "carry", b["carry"], True)], *([["為替", b["fx"], "delta", cell(B + "fx", b["fx"], True)]] if fx else []),
+                                  *([ja, b[k], "delta", cell(B + k, b[k], True)] for k, ja, _ in more), ["着地", b["landing"], "level", cell(B + "landing", b["landing"])],
+                                  [left, short, "rest", "ほぼ同じ" if side_ == "near" else cell(B + "short", short, absolute=True)]], label=3.9 if more else 1.8, value=1.3 if more else 1.25)
+    guess = "stock_guess" in ((page.get("rules") or {}).get("weak") or [])
+    deck.text(5.6, 1.5, 7.23, 0.3, [[["予算までの橋（基本ケース）", 14, SUB, True], *([["　在庫の数量は仮の数字", 14, NEG, True]] if guess else []), *([["　小さい棒は最小の長さ" if guess else "　ごく小さい棒は最小の長さで描いた", 12 if guess else 14, SUB, not guess]] if deck.tiny else [])]], 14)
     top = 4.5 if fx else 5.02                                 # 為替の行が増えるので、要点の枠を上に広げる
     deck.box(0.5, top, 12.33, 6.95 - top, None, LINE)
     points = [[["今月の要点　", 14, TEXT, True], [kit["points"]["label"], 12, SUB]]] + [f"・{x['text']}（{'・'.join(x['cards'])}）" for x in kit["points"]["lines"]]
-    notes.points(kit)
     wide, room = lambda s: sum(1 if ord(c) > 255 else 0.62 for c in s), 62.5  # noqa: E731     横12.26インチに、14ポイントの全角は63字入る
+    space, must = int((6.9 - top) * 72 / (14 * PITCH) / 0.9), kit["points"].get("must", 4)      # 14ポイントで入る行の数と、必ず載せる行の数
+
+    def lines(x):                                             # 1つの文が使う行の数。カードの番号だけが残る分は、下で字を詰めて前の行に収める
+        size = wide(x)
+        return int(-(-(size - (size % room if size > room and size % room <= wide(x[x.rfind("（F"):]) + 1 else 0)) // room))
+    rows, cut = lambda some: 1 + sum(map(lines, some)), len(points)  # noqa: E731
+    while cut > must + 1 and rows(points[1:cut]) + (cut < len(points)) > space:             # 入りきらない行は、重ねずに後ろから外し、ノートに全文があると書く
+        cut -= 1
+    notes.points({**kit, "points": {**kit["points"], "lines": kit["points"]["lines"][:cut - 1]}})
+    if cut < len(points):
+        rest = kit["points"]["lines"][cut - 1:]              # 外した行は、この枚のノートに全文を書き、数字も一覧に載せる
+        for j, line in enumerate(rest, 2):
+            start = len(notes.rows)
+            notes.points({**kit, "points": {**kit["points"], "lines": [line]}})
+            for x in notes.rows[start:]:
+                x["place"] = f"ノート・段落{j}"
+        deck.slide.notes_slide.notes_text_frame.text = "\n".join(["今月の要点の続き", *(f"{x['text']}（{'・'.join(x['cards'])}）" for x in rest)])
+        points = points[:cut] + ["（要点の続きは、この枚のノートにある）"]
     tight, count = {}, 1
     for i, x in enumerate(points[1:], 1):
         size = wide(x)
@@ -768,7 +852,7 @@ def _slides(kit, notes):
         if size > room and tail <= wide(x[spot:]) + 1:       # カードの番号だけが次の行に残るときは、字の間を少し詰めて前の行に収める
             tight[i], size = -round((tail + 0.4) * 14 / len(x), 2), size - tail
         count += int(-(-size // room))
-    shape = deck.text(0.56, top + 0.03, 12.26, 6.9 - top, points, 14, gap=min(1.0, (6.9 - top) * 72 / (14 * PITCH) / count))
+    shape = deck.text(0.56, top + 0.03, 12.26, 6.9 - top, points, 14, gap=min(1.0, (6.9 - top) * 72 / (14 * PITCH) / (count + bool(tight))))      # 詰めても次の行に出る字体があるので、1行の余りを見る
     for i, space in tight.items():
         for r in shape.text_frame.paragraphs[i].runs:
             r._r.get_or_add_rPr().set("spc", str(round(space * 100)))
@@ -820,7 +904,7 @@ def _slides(kit, notes):
     deck.table(5.85, 1.85, [1.5] + [0.913] * 6, table, 12, 0.4, True, {(len(table) - 1, c) for c in range(7)})
     cut = extra.get("rebate_total")
     leak = [f"値引・リベートは予算に入っていないため、実績の{notes.money('derived.rebate_total', cut, True)}が全額、差に出ている。"] if cut is not None and not small(cut) and page["meta"].get("rebate_planned") is False else []
-    deck.text(5.85, 5.58, 6.98, 1.35, [*leak, f"中国・メキシコは決算が3か月早く、現地の1〜{n}月の分。日本・米国は4月から{(n + 2) % 12 + 1}月の分。", "表は億円の小数2桁。営業利益へのプラス・マイナスで書いている。", *(["この表の「為替」は、締めた月の外部の取引だけ。着地に入れた為替とは別のもの。"] if fx else [])], 12, SUB)
+    deck.text(5.85, 5.58, 6.98, 1.35, [*leak, f"中国・メキシコは決算が3か月早く、現地の1〜{n}月の分。日本・米国は4月から{(n + 2) % 12 + 1}月の分。", "表は億円の小数2桁。営業利益へのプラス・マイナスで書いている。", *(["リベートと在庫の計算し直しは着地だけ。この表の実績には入れていない。"] if page.get("rules") else []), *(["この表の「為替」は、締めた月の外部の取引だけ。着地に入れた為替とは別のもの。"] if fx else [])], 12, SUB)
 
     # 4 見通しの違い
     previous = page.get("previous") or {}
@@ -847,7 +931,8 @@ def _slides(kit, notes):
                 run += tc[k]
                 low = min(low, run)
             floor = float(int(low / 1000 - 0.2) * 1000) if low > 2000 else 0.0
-            low = deck.bars(0.5, 1.88, 6.6, 4.1 if fx else 4.3, rows, floor, 2.75)
+            added = "deal" in tc                              # 2行が増え、名前が長いので、名前の欄を広げる
+            low = deck.bars(0.5, 1.88, 6.6, 4.15 if fx else 4.35, rows, floor, 3.9 if added else 2.75, 1.25)
             tiny = "ごく小さい棒は最小の長さ。" if deck.tiny else ""
             deck.text(0.5, 6.08 if fx else 6.3, 6.6, 0.82 if fx else 0.6, [f"棒の左端は0ではなく{notes.add('calc:棒の左端', floor, 'oku1', f'{int(floor / 100)}億円')}。差を見やすくするため。" + tiny if floor else "棒の左端は" + notes.money("calc:棒の左端", low) + "。縦の線が0円。" + tiny if low < 0 else "棒の左端は0。" + tiny, f"プラスは、着地見込みのほうが上。{FORECAST}を直すかはCFOが決める。", *([f"「為替」は、着地に入れた全額。{FORECAST}の中の為替の分は、分けていない。"] if fx else [])], 12, SUB)
             left = 7.5
@@ -856,10 +941,13 @@ def _slides(kit, notes):
             q = previous["common"]
             deck.text(left, 1.9, 5.3, 0.7, [[["前回 ", 14], [notes.money("previous.common.before", q["before"]), 18, TEXT, True], ["　→　今回 ", 14], [notes.money("previous.common.after", q["after"]), 18, TEXT, True]], f"差（今回−前回） {notes.money('derived.landing_vs_previous', extra['landing_vs_previous'], True)}"], 14)
             table = [["", "新しく締めた月", "残りの月"]] + [[ja, _signed(notes, f"previous.common.closed.{k}", q["closed"][k]), _signed(notes, f"previous.common.rest.{k}", q["rest"][k])] for k, ja in _have(SPLIT, q["closed"])]
-            deck.table(left, 2.7, [2.1, 1.6, 1.4], table, 13, 0.38, True)
-            deck.text(left, 5.9, 5.3, 1.0, ["「その他・未説明」は、固定費・原価" + ("" if fx else "・為替") + "・連結調整をまとめたもの。", "表は億円の小数2桁。表示は四捨五入のため、合計が合わないことがあります。"], 12, SUB)
+            added = "deal" in q["closed"]
+            deck.table(left, 2.6 if added else 2.7, [2.45, 1.5, 1.38] if added else [2.1, 1.6, 1.4], table, 13, 0.3 if added else 0.38, True)
+            deck.text(left, 6.2 if added else 5.9, 5.3, 0.78 if added else 1.0, ["「その他・未説明」は、固定費・原価" + ("" if fx else "・為替") + "・連結調整" + ("（在庫は別の行）。" if added else "をまとめたもの。"), "表は億円の小数2桁。四捨五入で合計が合わないことがある。" if added else "表は億円の小数2桁。表示は四捨五入のため、合計が合わないことがあります。", *_beside(page, notes, True)], 12, SUB)
         else:
             deck.text(left, 1.9, 5.3, 0.5, ["前回の試算はない（6月締めが最初）"], 14)
+            if _beside(page, notes):
+                deck.text(left, 6.2, 5.3, 0.5, _beside(page, notes, True), 12, SUB)
 
     # 5・6 着地に入れた為替
     if fx:
@@ -875,10 +963,15 @@ def _slides(kit, notes):
         return "予算とほぼ同じ" if small(room) else f"予算{'に' if room < 0 else 'を'}{notes.money('derived.landing_vs_budget.基本', room, absolute=True, way=('上回る', '届かない'))}{'届かない' if room < 0 else '上回る'}"
     if talks["effect"] < 0.5:
         title = f"価格の再交渉は、いまの条件では未合意の{notes.add('talks.effect', talks['effect'], 'oku2', '試算が、ほぼ0')}。基本の着地は{against()}"
-    elif room > -0.5:
+    elif narrative.budget_gap(room)["side"] != "short":
         title = ("基本の着地は予算とほぼ同じ" if small(room) else f"基本の着地は既に{against()}見込み") + f"。価格の再交渉の試算は、さらに{notes.money('talks.effect', talks['effect'], True)}（未合意）"
     else:
-        title = f"価格の再交渉は、未合意の試算で{notes.money('talks.effect', talks['effect'], True)}。" + ("実現すれば予算に届く計算" if talks["short_after"] < 0.5 else f"実現しても予算に{notes.money('talks.short_after', talks['short_after'], way=SHORT)}届かない")
+        after = narrative.budget_gap(-talks["short_after"])["side"]             # 交渉のあとも、ほぼ同じ・届かない・上回るの3つ
+        if after == "short":
+            then = f"実現しても予算に{notes.money('talks.short_after', talks['short_after'], way=SHORT)}届かない"
+        else:
+            then = "実現すれば予算とほぼ同じになる計算" if after == "near" else "実現すれば予算を上回る計算"
+        title = f"価格の再交渉は、未合意の試算で{notes.money('talks.effect', talks['effect'], True)}。{then}"
     deck.page(mark(land) + title)
     deck.box(0.5, 1.55, 6.3, 5.3, None, TEXT, True, 1.75)
     deck.text(0.7, 1.65, 5.9, 0.5, [[["未合意", 22, NEG, True], ["　基本ケースの試算。着地には足していない", 14, SUB]]], 14, anchor=MSO_ANCHOR.MIDDLE)
@@ -890,12 +983,17 @@ def _slides(kit, notes):
     if goal is not None:
         table.append([f"{FORECAST}との差", "ほぼ同じ"] if small(goal) else [f"{FORECAST}までの不足" if goal > 0 else f"{FORECAST}を上回る額", cell("derived.official_short.effect", goal, absolute=True)])
     deck.table(0.7, 2.25, [3.6, 2.2], table, 14, 0.4 if goal is None else 0.33)
-    conditions = ["前提", f"・全取引先と合意し、これから交渉できる期間の売価不足の{notes.percent('talks.recover', talks.get('recover', 0.3))}を取り戻す（仮定）", "・" + _talks_from(page, n)]
+    cost = talks.get("deal_cost")
+    conditions = ["前提", f"・全取引先と合意し、これから交渉できる{'' if cost is not None else '期間の'}売価不足の{notes.percent('talks.recover', talks.get('recover', 0.3))}を取り戻す（仮定）", "・" + _talks_from(page, n)]
     if talks.get("late") is not None:
         conditions.append(f"・日本・米国の開始が{talks['late_month']}月に遅れると、効果の合計は{notes.money('talks.late', talks['late'], True)}")
-    conditions += [f"・この売価不足を{notes.percent('取り戻す割合の上限', 1.0)}取り戻しても{notes.money('talks.full', talks['full'], True)}", "・値上げで注文が減る影響は含まない。値引・リベートは、会社の平均の率による推計"]
+    if any(row[2] < 0 for row in talks["by_customer"]):
+        conditions.append("・段階を超えてリベートが増え、効果がマイナスになる取引先がある")
+    conditions.append(f"・この売価不足を{notes.percent('取り戻す割合の上限', 1.0)}取り戻しても{notes.money('talks.full', talks['full'], True)}")
+    conditions.append("・値上げで注文が減る影響は含まない。値引・リベートは、会社の平均の率による推計" if cost is None else
+                      "・値上げで注文が減る影響と、交渉の費用は含まない。リベートは契約（架空）で計算し直し、" + ("ほとんど変わらない" if small(cost) else f"{'増える' if cost > 0 else '減る'}分{notes.money('talks.deal_cost', cost, absolute=True)}を{'引いた' if cost > 0 else '足した'}"))
     if talks.get("effect_outlook") is not None:
-        conditions.append(f"・効果は予算のレートで計算。見通しのレートなら{notes.fixed('talks.effect_outlook', talks['effect_outlook'])}")
+        conditions.append(f"・効果は予算のレートで計算。見通しのレートなら{notes.fixed('talks.effect_outlook', talks['effect_outlook'])}" + (f"（着地は{notes.fixed('talks.landing_outlook', talks['landing_outlook'], sign=False)}）" if talks.get("landing_outlook") is not None else ""))
     deck.text(0.7, 4.32, 5.9, 2.5, conditions, 13 if talks.get("effect_outlook") is not None else 14, space=1)
     cell = notes.column([talks["effect"], extra["talks_rest"]["effect"], *(talks["by_customer"][i][2] for i in extra["talks_top"])])
     table = [["取引先（効果の大きい順）", "効果"]]
@@ -912,10 +1010,16 @@ def _slides(kit, notes):
     # 8 今月決めること
     begin()
     todo = kit["decisions"]
-    deck.page("今月決めることは" + notes.count("決めることの件数", len(todo)) if todo else "今月、新しく決める案件はありません")
+    gap_ = extra.get("official_gap")
+    also = gap_ is not None and not small(gap_)      # 公式フォーキャストを直すかも、この枚で決める
+    deck.page("今月決めることは" + ("施策" if also else "") + notes.count("決めることの件数", len(todo)) + (f"と{FORECAST}の扱い" if also else "") if todo else f"今月決めることは{FORECAST}の扱い" if also else "今月、新しく決める案件はありません")
     if todo and extra["first"]:                              # 画面と同じ、先に決めるものと理由
         deck.text(0.5, 1.42, 12.33, 0.3, [extra["first"]], 14, bold=True)
-    room_h = min(1.68, 5.15 / max(len(todo), 1) - 0.12)
+    room_h = min(1.68, (4.75 if also else 5.15) / max(len(todo), 1) - 0.12)
+    if also:
+        deck.box(0.5, 6.53, 12.33, 0.42, None, LINE)
+        deck.text(0.7, 6.58, 9.0, 0.32, [[[f"{FORECAST}の扱い", 13, TEXT, True], [f"：保つ・直す・保留のどれか（着地との差 {notes.money('derived.official_gap', gap_, True)}）。保留なら来月に決め直す", 13]]], 13)
+        deck.text(9.8, 6.58, 2.95, 0.32, ["担当：CFO　期限：未定　状態：案"], 12, bold=True)
     for i, d in enumerate(todo[:5]):
         y = 1.8 + i * (room_h + 0.12)
         deck.box(0.5, y, 12.33, room_h, None, LINE)
@@ -925,35 +1029,36 @@ def _slides(kit, notes):
             deal = d["title"] == "価格の再交渉"
             head.append([f"　{'試算（未合意）' if deal else '実績−予算'} {notes.money('talks.effect' if deal else 'calc:予算との差（' + d['title'] + '）', d['amount'], True)}", 16, POS if d["amount"] > 0 else NEG, True])
         deck.text(0.7, y + 0.08, 11.9, 0.4, [head], 16)
-        lines = ["・" + x for x in d["notes"]]
+        lines = ["・" + x for x in (d["notes"][:1] + ["。".join(d["notes"][1:])] if len(d["notes"]) > 2 else d["notes"])]
         if d.get("once") is not None and not small(d["once"]):
-            lines.append(f"・うち一度だけ {notes.money('once.total', d['once'], True)}、一度だけを除いた額 {notes.money('calc:decisions.rest（工場の費用）', d['rest'], True)}（続くおそれのある分）")
+            lines.append(f"・うち一度だけ {notes.money('once.total', d['once'], True)}、一度だけを除いた額 {notes.money('calc:decisions.rest（工場の費用）', d['rest'], True)}（続くおそれのある分）。会社別はExcel")
         key = {"工場の費用": "plant", "材料の値上がり": "material"}.get(d["title"])
         hit = [(k, v) for k, v in _burden(page, key).items() if v <= -0.5] if key else []
         if hit:                                             # 画面の6章と同じ：工場の費用は、一度だけの分を除いた額で並べる
             lines.append(f"・対象の会社{'（一度だけを除いた額）' if key == 'plant' else ''}：" + "、".join(f"{names[k]} {notes.money(f'calc:対象の会社の額（{key}・{k}）', v, True)}" for k, v in sorted(hit, key=lambda x: x[1])))
-        deck.text(0.7, y + 0.5, 8.6, room_h - 0.52, lines, 14 if len(lines) < 5 else 13)
-        deck.text(9.4, y + 0.5, 3.3, room_h - 0.55, [f"担当：{d['owner']}", f"期限：{d['due']}", f"状態：{d['state']}"], 14, bold=True)
+        deck.text(0.7, y + 0.5, 9.45, room_h - 0.52, lines, 14 if len(lines) < 5 else 13)
+        deck.text(10.3, y + 0.5, 2.4, room_h - 0.55, [f"担当：{d['owner']}", f"期限：{d['due']}", f"状態：{d['state']}"], 14, bold=True)
     if not todo:
-        deck.text(0.5, 1.7, 12.3, 0.5, ["前の月までに決めたことは、打ち手の一覧で確かめる。"], 14)
+        deck.text(0.5, 1.7, 12.3, 0.5, [("新しく決める施策はない。" if also else "") + "前の月までに決めたことは、打ち手の一覧で確かめる。"], 14)
 
     # 9 前提と限界
     begin()
     deck.page("前提と限界")
-    meta, assume = page["meta"], page["assumptions"]
+    meta, assume, rules = page["meta"], page["assumptions"], page.get("rules")
     percent = lambda c, k, sign=False, way=None: notes.percent(f"assumptions.{c}.{k}", assume[c][k], sign, way)  # noqa: E731
-    lines = [[["仮定", 14, TEXT, True]], f"・基本ケースは、数量・売価の差の{percent('基本', 'carry')}が続くとして取引先・製品ごとに試算（リベートは実績の率）。そのほかの差は、一度だけの費用を除いた月平均の{percent('基本', 'carry')}が続くと仮定"]
+    lines = [[["仮定", 14, TEXT, True]], f"・基本ケースは、数量・売価の差の{percent('基本', 'carry')}が続くとして取引先・製品ごとに試算（リベートは{'契約で計算' if rules else '実績の率'}）。そのほかの差は、一度だけの費用を除いた月平均の{percent('基本', 'carry')}が続くと仮定"]
     for c in CASES[1:]:
         a = assume[c]
         lines.append(f"・{c}：続く割合{percent(c, 'carry')}、数量{percent(c, 'volume', True)}、材料が{percent(c, 'material', way=('高い', '安い'))}{'高い' if a['material'] > 0 else '安い'}、{percent(c, 'usd', way=('の円安', 'の円高'))}の{'円安' if a['usd'] > 0 else '円高'}")
-    lines += [f"・価格の再交渉は、これから交渉できる期間の売価不足の{notes.percent('talks.recover', talks.get('recover', 0.3))}を取り戻すと仮定。未合意で、着地には入れていない", "・上振れ・下振れは、起こりやすさや上限を示さない" + ("" if fx else "。為替は円／ドルだけ"), *([f"・為替は、{'残りの月も予算のレートのまま' if not fx.rates else '締めた時点の市場のレートが続く' if fx.market else 'CFOが決めた率になる'}と仮定。上振れ・下振れでは、ドル・元・ペソをすべて同じ率だけ動かす"] if fx else []), [["元の仕訳との照合", 14, TEXT, True]], "・照合済み：" + "、".join(meta.get("checked", [])), "・照合していない：" + "、".join(meta.get("unchecked", []))]
+    lines += [f"・価格の再交渉は、{'' if rules else 'これから交渉できる期間の'}売価不足の{notes.percent('talks.recover', talks.get('recover', 0.3))}を取り戻すと仮定。未合意で、着地には入れていない", "・上振れ・下振れは、起こりやすさや上限を示さない" + ("" if fx else "。為替は円／ドルだけ"), *([f"・為替は、{'残りの月も予算のレートのまま' if not fx.rates else '締めた時点の市場のレートが続く' if fx.market else 'CFOが決めた率になる'}と仮定。上振れ・下振れでは、ドル・元・ペソをすべて同じ率だけ動かす"] if fx else []), [["元の仕訳との照合", 14, TEXT, True]], "・照合済み：" + "、".join(meta.get("checked", [])), "・照合していない：" + "、".join(meta.get("unchecked", []))]
     rest_name = page["factors"][-1]["label"]
     if page.get("loose"):
         moved = page["loose"]["carried"]["基本"]
         effect = f"基本の着地を約{notes.money('loose.carried.基本', moved, absolute=True, way=LIFT)}{'下げている' if moved < 0 else '上げている'}" if abs(moved) >= 5 else "着地への影響はごくわずか"      # 5百万円未満は、億円で0.0になる
         lines.append("・" + _loose(page, names, notes, rest_name) + effect)
-    lines += [[["そのほか", 14, TEXT, True]], "・要点の文：" + kit["points"]["label"], "・途中の月の会議用。年度末の月次報告とは、感応度の計算期間が違う", "・会社、取引先、金額はすべて架空"]
-    deck.text(0.5, 1.5, 7.6, 5.4, lines, 13 if fx else 14, space=2 if fx else 3)
+    lines += (["・要点の文：" + kit["points"]["label"] + "。途中の月の会議用（年度末の月次報告とは感応度の期間が違う）。会社、取引先、金額はすべて架空"] if rules else
+              [[["そのほか", 14, TEXT, True]], "・要点の文：" + kit["points"]["label"], "・途中の月の会議用。年度末の月次報告とは、感応度の計算期間が違う", "・会社、取引先、金額はすべて架空"])
+    deck.text(0.5, 1.42 if rules else 1.5, 7.7 if rules else 7.6, 4.35 if rules else 5.4, lines, 13 if fx or rules else 14, space=0 if rules else 2 if fx else 3)
     years = sorted(k for k in page["backtest"] if k != "unit")
     deck.text(8.5, 1.5, 4.33, 0.28, [f"着地と実績の差の平均（億円。6月〜2月締めの{notes.count('締め月の数', 9, '回')}）"], 12, SUB, True)
     if years:
@@ -969,7 +1074,7 @@ def _slides(kit, notes):
     y = 3.62
     study = page["keep"]
     chosen = notes.percent("keep.rate", study["rate"])
-    lines = [[["続く割合と、弱い所", 14, TEXT, True]], f"・続く割合{chosen}は、本人が決めた"]
+    lines = [[["続く割合" if rules else "続く割合と、弱い所", 14, TEXT, True]], f"・続く割合{chosen}は、本人が決めた"]
     if study["years"]:
         n_years = len(study["years"])
         mine, best = (_rate_row(page, k) for k in (study["rate"], study["best"]))
@@ -981,8 +1086,16 @@ def _slides(kit, notes):
         lines.append(f"・過去{notes.count('keep.years（年の数）', n_years, '年')}分しかない。合う割合は、締める月により{notes.percent('keep.by_close.min', study['by_close']['min'])}から{notes.percent('keep.by_close.max', study['by_close']['max'])}までばらつく")
     else:
         lines.append("・終わった年度の記録がないため、過去の外れとは比べていない")
-    lines += ["・固定費の回収の差は「そのほかの差」に含めて続くとみる。この先の生産量による変化は、個別に予測していない"]
-    deck.text(8.5, y, 4.33, 6.95 - y, lines, 13, space=3)
+    lines += ["・固定費の回収の差は「そのほかの差」に含む。生産量による先の変化は予測していない" if rules else "・固定費の回収の差は「そのほかの差」に含めて続くとみる。この先の生産量による変化は、個別に予測していない"]
+    deck.text(8.5, 3.45 if rules else y, 4.33, 2.35 if rules else 6.95 - y, lines, 13, space=0 if rules else 3)
+    if rules:                                                # 弱い所は、下の幅いっぱいに、本文より大きい字で書く
+        weak = _weak(page, notes)
+        deck.box(0.5, 5.84, 12.33, 1.14, SOFT)
+        deck.box(0.5, 5.84, 0.08, 1.14, NEG)
+        deck.text(0.7, 5.87, 12.0, 0.27, ["この着地の弱い所"], 15, NEG, True)
+        half = (len(weak) + 1) // 2
+        for i, part in enumerate((weak[:half], weak[half:])):
+            deck.text(0.7 + i * 6.1, 6.17, 6.0, 0.8, ["・" + x for x in part], 14, bold=True)
     return deck.prs
 
 
@@ -1004,6 +1117,12 @@ CHECK = {"#,##0.0;-#,##0.0": "#,##0.000;-#,##0.000", "0.00;-0.00": "0.000;-0.000
 
 def _sum(values):
     return float(sum((Decimal(repr(v)) for v in values), Decimal(0)))
+
+
+class Judge(NamedTuple):
+    """文字を返す式と、その結果。"""
+    text: str
+    value: str
 
 
 class Book:
@@ -1044,12 +1163,17 @@ class Book:
         c = self.ws["A4"]
         c.value, c.font, c.alignment = text, Font(name=FONT, size=10, bold=True), Alignment(wrap_text=True, vertical="top")
 
-    def add(self, values, bold=False, fmt=MONEY, items=()):
-        """1行を書く。items は、数字の列の順に「共通データのどこの値か」。検算の式の分は書かなくてよい。数と合わなければ止まる。"""
-        items = list(items)
+    def add(self, values, bold=False, fmt=MONEY, items=(), styles=None):
+        """1行を書く。items は、数字の列の順に「共通データのどこの値か」。検算の式の分は書かなくてよい。数と合わなければ止まる。styles は、行の中で書式が違う列 {列の番号: 書式}。"""
+        items, usual = list(items), fmt
         for i, v in enumerate(values, 1):
             c = self.ws.cell(self.row, i)
             if v is None:
+                continue
+            fmt = (styles or {}).get(i, usual)
+            if isinstance(v, Judge):
+                c.value, c.font = v.text, Font(name=FONT, size=11, bold=bold)
+                self.results[self.ws.title, c.coordinate] = v.value
                 continue
             if not isinstance(v, str):
                 value = v.value if isinstance(v, Formula) else v
@@ -1101,7 +1225,10 @@ class Book:
                 match = re.fullmatch(r"xl/worksheets/sheet(\d+)\.xml", item.filename)
                 if match:
                     name = self.wb.sheetnames[int(match[1]) - 1]
-                    data = re.sub(r'(<c r="([A-Z]+\d+)"[^>]*><f>[^<]*</f>)<v\s*(?:/>|></v>)', lambda m, name=name: f"{m[1]}<v>{self.results[name, m[2]]!r}</v>", data.decode("utf-8")).encode("utf-8")
+                    def fill(m, name=name):
+                        v = self.results[name, m[2]]
+                        return f"{m[1]}<v>{v!r}</v>" if not isinstance(v, str) else m[1].replace("><f>", ' t="str"><f>', 1) + f"<v>{v}</v>"
+                    data = re.sub(r'(<c r="([A-Z]+\d+)"[^>]*><f>[^<]*</f>)<v\s*(?:/>|></v>)', fill, data.decode("utf-8")).encode("utf-8")
                 new.writestr(item, data)
         os.replace(draft, path)
 
@@ -1121,11 +1248,15 @@ class Book:
         if self.ws["A4"].value:                             # 4行目の文は、表の幅いっぱいを使う
             last, room = 0, 0.0
             for letter, w in widths.items():
-                if last >= 5 and room > 100:
+                if last >= 5 and room > 100 or last and room + w > 200:      # 印刷の1枚目の幅を超えない
                     break
                 last, room = last + 1, room + w
             self.ws.merge_cells(start_row=4, start_column=1, end_row=4, end_column=last)
             self.ws.row_dimensions[4].height = -(-size(self.ws["A4"].value) // (room - 3)) * 17 + 4
+        if sum(widths.values()) > 230:                      # 幅の広いシートは、A4では字が小さくなりすぎるので、A3で印刷する
+            self.ws.page_setup.paperSize = self.ws.PAPERSIZE_A3
+        if sum(widths.values()) > 330:                      # それでも小さいシートは、横に2枚以上に分ける。1列目は、どの紙にも出す
+            self.ws.page_setup.fitToWidth, self.ws.print_title_cols = -(-int(sum(widths.values())) // 230), "A:A"
         for line in self.ws.iter_rows(min_row=5):
             tall = 1
             for c in line:
@@ -1143,6 +1274,10 @@ class Book:
                     if c.row > 5 and not c.alignment.wrap_text:
                         c.alignment = Alignment(vertical="top")
             self.ws.row_dimensions[line[0].row].height = tall * 19 + 2
+
+
+ADDED = (("deal", DEAL), ("stock", STOCK))      # Excel の列と行に足す二つの差
+SHOWN = "#,##0"                             # 件数や、契約の通貨の実額
 
 
 def _talks_from(page, n, book=False):
@@ -1171,7 +1306,8 @@ def _case_note(book, notes, page):
             notes.file, notes.where = "xlsx", f"着地とケース!A{book.row + 1}"
             amount = lambda path, v: notes.add(path, v, "mil1", ("−" if v < 0 else "＋") + f"{_q(abs(v))}百万円")  # noqa: E731
             book.foot(f"続く割合を{notes.percent(f'keep.rows[{j}].rate', study['rows'][j]['rate'])}にした額は、このシートの{c}の行では{amount(f'landing.common.{c}.carry', v)}、「リスクと機会」のシートでは{amount(f'ro.{side}[{i}].effect', keep['effect'])}で、一致しない。"
-                      "このシートは、前提を順に替えた内訳で、続く割合・数量・材料が変わって動く為替も「基本からの増減：為替」の列に入れている。「リスクと機会」は、続く割合だけを替えた額で、為替の動きも含む。")
+                      "このシートは、前提を順に替えた内訳で、続く割合・数量・材料が変わって動く為替も「基本からの増減：為替」の列に入れている"
+                      + ("（リベートと在庫の計算し直しの分も、それぞれの列）" if "deal" in page["landing"]["common"][c] else "") + "。「リスクと機会」は、続く割合だけを替えた額で、為替の動き" + ("や、リベートと在庫の分" if "deal" in page["landing"]["common"][c] else "") + "も含む。")
             return
 
 
@@ -1179,7 +1315,7 @@ def _ro_sheet(book, notes, names, page):
     """リスクと機会のシート。どの行も、基本の着地＋影響−着地＝0 を検算する。"""
     ro, extra = page.get("ro"), page["derived"]
     head = ["種類", "何が起きたら", "前提と時期", "利益への影響", "そのときの着地", "検算：基本の着地＋影響", "検算：差（この行の着地との差）", "自分たちで動かせるか", "起こりやすさ", "根拠", "見張る数字", "次にやること（案）"]
-    book.sheet("リスクと機会", "リスクと機会（基本の着地からの増減。年間の営業利益）", head, "単位：百万円。画面と会議資料は億円。影響は、基本ケースからその行だけを動かした増減（為替込み。価格の再交渉だけは、予算のレート）。機会は、条件がそろえば利益が増える額（試算）")
+    book.sheet("リスクと機会", "リスクと機会（基本の着地からの増減。年間の営業利益）", head, "単位：百万円。画面と会議資料は億円。影響は、基本ケースからその行だけを動かした増減（" + ("為替込み。リベートと在庫の計算し直しも込み" if "deal" in page["landing"]["common"]["基本"] else "為替込み") + "。価格の再交渉だけは、予算のレート）。機会は、条件がそろえば利益が増える額（試算）")
     if not ro:
         book.add([_ro_reason(page)])
         book.close()
@@ -1233,7 +1369,7 @@ def _fx_sheet(book, notes, names, fx):
     cross = ["表", "行", *who, "合計", "検算：会社の合計", "検算：差（合計の列との差）", "説明", "", "検算の対象", "検算：上の行の合計", "検算：差（合計の行との差）"]
     book.sheet("為替", "着地に入れた為替（基本ケース、年間の営業利益への影響）", cross, "単位：百万円。画面と会議資料は億円。レートは円、差は%。利益への影響の額は、プラスが営業利益の増加、マイナスが減少。レートの表の「予算との差」は、予算のレートに対する変化率で、利益への影響の向きとは別")
     notes.file, notes.where = "xlsx", "為替!A4"
-    book.lead(notes.unconfirmed(book.kit["page"]) + _fx_source(fx) + (f"もう過ぎた月（{'、'.join(names[e] + 'の' + when for e, when in fx.past)}）は、その月の実際のレートを使った。" if fx.past else "") + "費用は会社の通貨とみなした（材料の元の通貨は未確認）。為替予約は含まない。「要因×会社」のシートの為替は、締めた月の外部の取引だけで、この表とは別のもの。" + ("知らせがある。いちばん下の表を見ること。" if fx.notices else ""))
+    book.lead(notes.unconfirmed(book.kit["page"]) + _fx_source(fx) + (f"もう過ぎた月（{'、'.join(names[e] + 'の' + when for e, when in fx.past)}）は、その月の実際のレートを使った。" if fx.past else "") + "費用は会社の通貨とみなした（材料の元の通貨は未確認）。為替予約は含まない。" + ("為替の内訳は、リベートと在庫の二つを入れる前の側で測った額。感応度は、レートを動かすと着地がいくら変わるかで、リベートも在庫も入れた着地どうしの差。" if "deal" in book.kit["page"]["landing"]["common"]["基本"] else "") + "「要因×会社」のシートの為替は、締めた月の外部の取引だけで、この表とは別のもの。" + ("知らせがある。いちばん下の表を見ること。" if fx.notices else ""))
     checks = []
 
     def grid(kind, rows, inner=()):
@@ -1271,9 +1407,12 @@ def _fx_sheet(book, notes, names, fx):
         book.head(["表", "レートの動き", *who, "合計", "検算：会社の合計", "検算：差（合計の列との差）", "説明"])
         words = {"yen": ("1ドルが1円上がる（円安）", "元・ペソも、ドルと同じ率で動くとした。もう過ぎた月は動かさない"), "peso": ("1ドルが1ペソ上がる（ペソ安）", "円とドルの間は動かないとした。もう過ぎた月は動かさない")}
         first = book.row
+        whole = "。着地がいくら変わるか（リベートも在庫も入れた着地どうしの差）" if "deal" in book.kit["page"]["landing"]["common"]["基本"] else ""
         for k, x in fx.sense.items():
-            r, cells = book.row, [v.value for v in x["by"].values()]
-            book.add(["感応度", words[k][0], *cells, "", x["total"].value, Formula(f"=SUM(C{r}:G{r})", _sum(cells)), Formula(f"=I{r}-H{r}", _sum((*cells, -x["total"].value))), words[k][1]], items=[*(v.path for v in x["by"].values()), x["total"].path])
+            r, cells, by = book.row, [v.value for v in x["by"].values()], book.kit["page"]["fx_in"]["sensitivity_by"][k]
+            alone = [by["ADJ"]] if "ADJ" in by else []       # 在庫も入れた差は、連結だけに出る分がある
+            cells += alone
+            book.add(["感応度", words[k][0], *cells, *([] if alone else [""]), x["total"].value, Formula(f"=SUM(C{r}:G{r})", _sum(cells)), Formula(f"=I{r}-H{r}", _sum((*cells, -x["total"].value))), words[k][1] + whole], items=[*(v.path for v in x["by"].values()), *([f"fx_in.sensitivity_by.{k}.ADJ"] if alone else []), x["total"].path])
         checks.append(f"J{first}:J{book.row - 1}")
     if fx.gaps:
         book.head(["表", "会社と通貨", "予算のレート（円）", "使ったレート（円）", "予算との差（%）", "レートの年月", "出どころ"])
@@ -1290,9 +1429,10 @@ def _fx_sheet(book, notes, names, fx):
             book.add(["1ドルあたり", f"{names[x['entity']]}・{CURRENCY[c]}", x["budget"], x["rate"], v, said, None, None, None, None, "（予算のレート ÷ 使ったレート − 1）× 100。1ドルあたりの額が小さいほど、その通貨は高い。マイナスは安い"], fmt=RATE, items=[f"{where}.budget", f"{where}.rate", f"calc:{where}.stronger×100"])
     if fx.miss:
         book.head(["表", "着地の外れ（平均）", "全体", "会社ごとの合計", "打ち消しで消えた割合（%）", "説明"])
+        rules = " ／ リベートと在庫は入れていない" if book.kit["page"].get("rules") else ""      # 二つも入れた外れは、「会計の決まり」のシート
         for k, ja in (("before", "為替を入れる前"), ("after", "為替を入れた後")):
             for y, x in fx.miss[k].items():
-                said = book.words(6, lambda: f"締め{notes.count('keep.count', book.kit['page']['keep']['count'], '回')}の平均。外れは、着地と年間実績の差の絶対値。会社ごとの合計は、連結だけに出る分も含む") if y == "all" else None
+                said = book.words(6, lambda: f"締め{notes.count('keep.count', book.kit['page']['keep']['count'], '回')}の平均。外れは、着地と年間実績の差の絶対値。会社ごとの合計は、連結だけに出る分も含む" + rules) if y == "all" else None
                 book.add(["過去の外れ", f"{ja}（{'全部の年度' if y == 'all' else y + '年度'}）", x["whole"].value * 100, x["each"].value * 100, x["offset"].value, said], items=[*(f"calc:{x[c].path}×100（億円を百万円に直す）" for c in ("whole", "each")), x["offset"].path])
     if fx.notices:
         book.head(["表", "会社と種類", "扱い", "理由"])
@@ -1302,13 +1442,293 @@ def _fx_sheet(book, notes, names, fx):
     book.close(checks)
 
 
+# ---------------------------------------------------------------- 会計の決まり（付録F）のシート
+WEAK = {"stock_guess": "在庫の数量は、実際の記録ではなく仮の数字。部品・仕掛品・製品に分ける割合も仮定",
+        "no_transit": "運んでいる途中（輸送中）の在庫は、含んでいない。中国・メキシコは決算が3か月早いが、数量は同じ月に動くとみなしている。加工で減る分も含まない",
+        "fifo": "在庫は、古い順ではなく、平均で移す計算。在庫から払い出した数量と、外への販売から求めた数量が合わない分は、原価を消しきれずに差が残る。数量を動かすケースでは、グループ内の売価も、わずかに連結の利益に残る",
+        "miss_up": "過去の締めで確かめると、二つを入れた方が、外れの平均が大きくなる（上の「過去の締めの外れ」の表）",
+        "cpa": "この会計の決まりは、公認会計士の確認を受けていない",
+        "loose_sale": "製品の付かない売上は、今のまま、この先も続く差に入れている"}
+CCY_NAME = {"JPY": "円", **CURRENCY}
+DIFF = "検算：差（この行との差）"
+
+
+def _term(point) -> str:
+    """契約の期間の端 [年度, 期]。"""
+    return f"{point[0]}年度の第{point[1]}期"
+
+
+def _proved(book, label, value, item, cells, parts, why="", checks=None):
+    """画面の値の行を書き、上の行のます目（cells）から足し直して確かめる。parts は［符号, 値］。"""
+    r = book.row
+    text = "=" + "".join(("-" if sign < 0 else "+" if i else "") + cell for i, (sign, cell) in enumerate(cells))
+    whole = _sum(sign * v for sign, v in parts)
+    book.add([label, None, value, Formula(text, whole), Formula(f"=D{r}-C{r}", _sum((whole, -value))), why], True, items=[item])
+    if checks is not None:
+        checks.append(f"E{r}")
+    return r
+
+
+def _against(book, rows, what):
+    """画面の合計と、明細から足し直した額を並べる表。rows は［行の名前, 画面の値, その場所, 式, 式の結果］。差の列の番地を返す。"""
+    book.head(["項目", "画面の合計", f"検算：{what}", "検算：差（画面の合計との差）"])
+    first = book.row
+    for label, value, item, formula, whole in rows:
+        r = book.row
+        book.add([label, value, Formula(formula, whole), Formula(f"=C{r}-B{r}", _sum((whole, -value)))], True, items=[item])
+    return f"D{first}:D{book.row - 1}"
+
+
+def _rules_sheet(book, names, page):
+    """二つの差の内訳、過去の外れと材料の割合の前と後、弱い所。"""
+    rules = page["rules"]
+    R, S, M = rules.get("deal"), rules.get("stock"), rules.get("misses")
+    head = ["項目", "", "金額", "検算：上の行からの再計算額", DIFF, "説明"]
+    book.sheet("会計の決まり", "会計の決まりを入れて変わる額（基本ケース）", head, "単位：百万円。画面と会議資料は億円。断りがなければ、プラスは営業利益が増える")
+    book.lead("契約とグループ内の在庫の明細は、すべて架空。公認会計士の確認は受けていない。")
+    checks = []
+    one = lambda label, v, item, why="": book.add([label, None, v, None, None, why], items=[item])  # noqa: E731
+    for k, ja, why in (("deal", DEAL, "今までの一律の率との差。リベートの総額ではない"), ("stock", STOCK, "在庫の増減の額ではない")):
+        one(ja, page["bridge"]["budget"]["基本"][k], f"bridge.budget.基本.{k}", why)
+
+    if R:
+        book.head(["リベート（今年度）", *head[1:]])
+        booked = book.row
+        one("計上済み（費用の額）", R["booked"], "rules.deal.booked")
+        first = book.row
+        for k, ja in (("past", "前の年度の分の直し"), ("closed", "今年度の締めた分の直し"), ("unbooked", "締めたが、まだ計上していない分"), ("future", "これから売る分")):
+            one(ja, R[k], "rules.deal." + k, "営業利益への影響。費用はマイナス")
+        ahead = _proved(book, "これから入れる額（費用の額）", R["ahead"], "rules.deal.ahead", [(-1, f"SUM(C{first}:C{first + 3})")], [(-1, R[k]) for k in ("past", "closed", "unbooked", "future")], "上の四つの行の、符号を替えた合計", checks)
+        _proved(book, "今年度のリベートの総額（費用の額）", R["year_total"], "rules.deal.year_total", [(1, f"C{booked}"), (1, f"C{ahead}")], [(1, R["booked"]), (1, R["ahead"])], "計上済み＋これから入れる額", checks)
+        one("まだ戻していない額（未確認。着地の外）", R["held"], "rules.deal.held")
+        book.add(["判定の記録がない契約の数", None, R["unjudged"], None, None, "記録がないと、利益を増やす直しは入れない"], items=["rules.deal.unjudged"], styles={3: SHOWN})
+
+        book.head(["外貨の直し方（二つの方法の差）", *head[1:]])
+        one("前の年度の分", R["gap_past"], "rules.deal.gap_past", "着地は、売ったときのレート。直した月のレートで計算した場合との差で、着地には足さない")
+        one("今年度の分", R["gap_this"], "rules.deal.gap_this", "直した月のレートに替えたときの、営業利益の変化（プラスは増える）")
+
+        book.head(["翌年度の見込みがずれた場合", *head[1:]])
+        one("翌年度の見込みが一割少ないときの、着地の差", R["next_year"]["low"], "rules.deal.next_year.low")
+        one("翌年度の見込みが一割多いときの、着地の差", R["next_year"]["high"], "rules.deal.next_year.high")
+
+        if R["waiting"]:
+            book.head(["判定待ちの契約（着地の外）", "取引先", "入れた場合の利益の変化", *head[3:]])
+            first = book.row
+            for i, x in enumerate(R["waiting"]):
+                _, _, year, customer = x["no"].split("-")          # 番号は、年度と取引先でできている
+                company = next(e for e in WHO[:4] if e[0] == customer[0])
+                value = x["value"]              # None は、明細が欠けて額が出ない契約。理由の文は番号の入った長い文なので、画面に任せる
+                why = x["why"] + "。" + x["word"] if value is not None else "明細が欠けていて、額は計算できない（理由は画面の「会計の決まり」の章）"
+                book.add([f"{names[company]}・{year}年度の契約", customer, value, None, None, why], items=[] if value is None else [f"rules.deal.waiting[{i}].value"])
+            total = R["waiting_total"]
+            if total["value"] is not None:
+                _proved(book, "合計（額が出る契約）" if total["missing"] else "合計", total["value"], "rules.deal.waiting_total.value", [(1, f"SUM(C{first}:C{book.row - 1})")], [(1, x["value"]) for x in R["waiting"] if x["value"] is not None], "着地にも、リベートの総額にも入れていない", checks)
+            if total["missing"]:
+                book.add(["額が出ない契約の数", None, total["missing"]], items=["rules.deal.waiting_total.missing"], styles={3: SHOWN})
+
+    if S:
+        book.head(["グループ内の在庫", *head[1:]])
+        first = book.row
+        for k, ja in (("seller", "売る会社の側"), ("buyer", "買う会社の側"), ("elimination", "グループ内の利益を消す分（消去）"), ("removed", "今までの見込み方から外した分（続く差と、グループ内の為替）")):
+            one(ja, S[k], "rules.stock." + k)
+        _proved(book, "在庫の表で計算し直した差（上の四つの合計）", S["diff"], "rules.stock.diff", [(1, f"SUM(C{first}:C{first + 3})")], [(1, S[k]) for k in ("seller", "buyer", "elimination", "removed")], "月ごとは「グループ内の在庫」のシート", checks)
+
+    if M:
+        book.head(["過去の締めの外れ（平均）", "", "二つを入れる前", "二つを入れた後", "", "説明"])
+        for y in [*sorted(k for k in M["before"] if k != "all"), "all"]:
+            book.add([f"{'全部の年度' if y == 'all' else y + '年度'}", None, M["before"][y] * 100, M["after"][y] * 100, None, "外れは、着地と年間実績の差の絶対値。どちらも為替は入っている" if y == "all" else None],
+                     items=[f"calc:rules.misses.{side}.{y}×100（億円を百万円に直す）" for side in ("before", "after")])
+        book.add(["確かめた締めの数", None, M["count"]], items=["rules.misses.count"], styles={3: SHOWN})
+        book.add(["実績に近づいた締めの数", None, M["closer"]], items=["rules.misses.closer"], styles={3: SHOWN})
+
+    book.head(["材料の割合（%）", "", "直す前", "直した後", "", "説明"])
+    book.add(["材料の使用額 ÷ 標準原価の実績", None, rules["material"]["before"] * 100, rules["material"]["after"] * 100, None, "直す前の分母は、連結の標準原価の実績。直した後は、外部の売上明細の標準原価の実績"],
+             fmt=RATE, items=["calc:rules.material.before×100", "calc:rules.material.after×100"])
+
+    if rules.get("weak"):
+        book.head(["この計算の弱い所", *[""] * 5])
+        for k in rules["weak"]:
+            if k in WEAK:
+                book.add([WEAK[k]])
+                book.ws.merge_cells(start_row=book.row - 1, start_column=1, end_row=book.row - 1, end_column=6)
+    book.close(checks)
+    for line in book.ws.iter_rows(min_row=6):                  # 結合した弱い所の文は、表の幅で高さを決め直す
+        if any(line[0].value == text for text in WEAK.values()):
+            line[0].alignment = Alignment(wrap_text=True, vertical="top")
+            book.ws.column_dimensions["A"].width = max(book.ws.column_dimensions["A"].width, 48)
+            book.ws.row_dimensions[line[0].row].height = 38
+
+
+def _contract_sheet(book, names, page):
+    """契約ごとの率、判定の記録、金額。列の合計を、画面の合計と比べる。"""
+    R = page["rules"]["deal"]
+    rows, col = R["rows"], get_column_letter
+    near = max([len(x["near"] or []) for x in rows] + [1])
+    head = ["会社", "取引先", "通貨", "期間", "決め方", "見込みの率（%。超えた分だけの方式は平均）", "計上に使う率（%。同じく平均）", "状態", "判定した役職", "前の年度の分の直し", "締めた分の直し", "未計上の分", "これから売る分",
+            "一段上の率なら", "一段下の率なら", "次の段階まで（契約の通貨）", *(["近い段階の金額（契約の通貨）"] * near), "判定の理由"]
+    book.sheet("契約ごとの明細", "契約リベートの、契約ごとの明細（基本ケース。契約はすべて架空）", head, "単位：百万円（率は%。段階までの額は契約の通貨の実額）。金額は営業利益への影響で、プラスは利益が増える")
+    book.lead("段階の欄は、その率に替えたときの着地の差。空の欄は、その段階がない（超えた分だけの方式は、段階ごとに率が違うので、率の列は期間の平均）。近い段階の金額は、一％以内にあるものだけ（上の明細は基本ケース。三つのケースは下の表）。")
+    first = book.row
+    for i, x in enumerate(rows):
+        r, K = book.row, f"rules.deal.rows[{i}]."
+        four = [x[k] for k in ("past", "closed", "unbooked", "future")]
+        more = [x["up"], x["down"], x["to_next"], *((x["near"] or []) + [None] * near)[:near]]
+        keys = ["up", "down", "to_next", *(f"near[{j}]" for j in range(near))]
+        book.add([names[x["entity"]], x["customer"], CCY_NAME[x["currency"]], f"{_term(x['start'])}〜{_term(x['end'])}", {"all": "届いた段階の率を全部に", "excess": "超えた分だけ"}[x["method"]],
+                  x["rate"] * 100, x["used_rate"] * 100, x["status"], x["by"] or ("まだ始まっていない" if x["status"] == "これから始まる" else "記録なし"), *four, *more, x["why"] or "記録なし"],
+                 items=[f"calc:{K}rate×100", f"calc:{K}used_rate×100", *(K + k for k in ("past", "closed", "unbooked", "future")), *(K + k for k, v in zip(keys, more) if v is not None)],
+                 styles={6: RATE, 7: RATE, **{n: SHOWN for n in range(16, 16 + near + 1)}})
+    last = book.row - 1
+    book.ws.auto_filter.ref = f"A5:{col(len(head))}{last}"
+    rows_ = []
+    for j, (k, ja) in enumerate((("past", "前の年度の分の直し"), ("closed", "今年度の締めた分の直し"), ("unbooked", "締めたが、まだ計上していない分"), ("future", "これから売る分"))):
+        c = col(10 + j)
+        rows_.append((ja, R[k], f"rules.deal.{k}", f"=SUM({c}{first}:{c}{last})", _sum(x[k] for x in rows)))
+    diffs = _against(book, rows_, "上の明細の合計")
+    if R.get("near_cases"):                               # どれかのケースで段階まで一％以内に近づく契約（付録FのF4）
+        book.head(["項目", "ケース", "近い段階の金額（契約の通貨）", "次の段階まで（契約の通貨）", "一段上の率なら", "一段下の率なら", "契約の通貨"])
+        for i, x in enumerate(R["near_cases"]):
+            K = f"rules.deal.near_cases[{i}]."
+            for j, amount in enumerate(x["near"]):
+                rest = [x[k] if j == 0 else None for k in ("to_next", "up", "down")]
+                book.add([f"{names[x['entity']]}・取引先 {x['customer']}", x["case"], amount, *rest, CCY_NAME[x["currency"]]],
+                         items=[f"{K}near[{j}]", *(K + k for k, v in zip(("to_next", "up", "down"), rest) if v is not None)], styles={3: SHOWN, 4: SHOWN})
+    book.close([diffs])
+
+
+def _stock_sheet(book, page):
+    """グループ内の在庫の月ごとの動き。残る内部の利益は、前の月の残りから消去を引いて確かめる。"""
+    S = page["rules"]["stock"]
+    book.sheet("グループ内の在庫", "グループ内の在庫（残りの月、基本ケース。明細はすべて架空）", ["月", "期", "売る会社の側", "買う会社の側", "消去", "残る内部の利益", "検算：前の残り−消去", "検算：差（残る内部の利益との差）"],
+               "単位：百万円。画面と会議資料は億円。売る側・買う側・消去は、プラスが営業利益の増加")
+    book.lead("売った月のレートで円の額を決め、グループの外に売れるまで変えない。消去＝月の初めに残る内部の利益−月の末に残る内部の利益。")
+    opening = book.row
+    book.add(["残りの月の初め", None, None, None, None, S["opening"]], items=["rules.stock.opening"])
+    first, before = book.row, S["opening"]
+    for i, m in enumerate(S["by_month"]):
+        r, K = book.row, f"rules.stock.by_month[{i}]."
+        three = [m[k] for k in ("seller", "buyer", "elimination")]
+        left = _sum((before, -m["elimination"]))
+        book.add([f"{(m['period'] + 2) % 12 + 1}月", f"第{m['period']}期", *three, m["balance"], Formula(f"=F{r - 1}-E{r}", left), Formula(f"=G{r}-F{r}", _sum((left, -m["balance"])))],
+                 items=[K + k for k in ("seller", "buyer", "elimination", "balance")])
+        before = m["balance"]
+    last = book.row - 1
+    rows = [(f"{ja}（残りの月の合計）", S[k], f"rules.stock.{k}", f"=SUM({c}{first}:{c}{last})", _sum(m[k] for m in S["by_month"]))
+            for k, ja, c in (("seller", "売る会社の側", "C"), ("buyer", "買う会社の側", "D"), ("elimination", "消去", "E"))]
+    gone = _sum(m["elimination"] for m in S["by_month"])
+    rows.append(("年度の末に残る内部の利益", S["closing"], "rules.stock.closing", f"=F{opening}-SUM(E{first}:E{last})", _sum((S["opening"], -gone))))
+    book.close([f"H{first}:H{last}", _against(book, rows, "上の月ごとの表から")])
+
+
+def _shortfall_sheet(book, names, page):
+    """取引先ごとの不足額を、予算のレートと見通しのレートで。合計は、不足がある取引先だけを足す。"""
+    F = page["rules"]["shortfall"]
+    book.sheet("二通りのレートの不足額", "売価の不足額（取引先の正味。予算のレートと、見通しのレート）", ["会社", "取引先", "予算のレート", "見通しのレート", "予算のレートの結論", "見通しのレートの結論", "レートで結論が変わるか"],
+               "単位：百万円。画面と会議資料は億円。プラスは不足、マイナスは予算より高く売れている額")
+    book.lead("交渉できる期間の、不足している額から、もらいすぎの額を引いた額。合計は、不足がある取引先だけを足した額。結論は、丸める前の額で決める。")
+    word = lambda v: "不足あり" if v > 0 else "不足なし"  # noqa: E731     shortfall.py の線（0より大きければ不足）と同じ
+    judge = lambda c, v: Judge(f'=IF({c}{book.row}>0,"不足あり","不足なし")', word(v))  # noqa: E731     金額を直すと、結論も変わる
+    first = book.row
+    for i, x in enumerate(F["rows"]):
+        K = f"rules.shortfall.rows[{i}]."
+        book.add([names[x["entity"]], x["customer"], x["budget"], x["outlook"], judge("C", x["budget"]), judge("D", x["outlook"]), Judge(f'=IF(E{book.row}=F{book.row},"同じ","変わる")', "変わる" if x["differs"] else "同じ")],
+                 items=[K + "budget", K + "outlook"])
+    last = book.row - 1
+    pick = lambda c: f'=SUMIFS(${c}${first}:${c}${last},${c}${first}:${c}${last},">0")'  # noqa: E731     結論の列でなく、金額そのもので選ぶ
+    rows = [(f"不足がある取引先の合計（{ja}）", F[k], f"rules.shortfall.{k}", pick(c), _sum(x[k] for x in F["rows"] if word(x[k]) == "不足あり"))
+            for k, ja, c in (("budget", "予算のレート", "C"), ("outlook", "見通しのレート", "D"))]
+    rows.append(("レートで結論が変わる取引先の数", F["differs"], "rules.shortfall.differs", f'=COUNTIF($G${first}:$G${last},"変わる")', float(F["differs"])))
+    book.close([_against(book, rows, "上の明細から")])
+
+
+def _rules_sheets(book, names, page):
+    """会計の決まりのシート。切り替えを切った方と、データがない方は出さない。"""
+    rules = page.get("rules")
+    if not rules:
+        return
+    _rules_sheet(book, names, page)
+    if rules.get("deal"):
+        _contract_sheet(book, names, page)
+    if rules.get("stock"):
+        _stock_sheet(book, page)
+    if rules.get("shortfall"):
+        _shortfall_sheet(book, names, page)
+
+
+def _plant_rows(book, page, names, at, plant_row):
+    """工場の費用を、一度だけの分（標準原価の改定）と、除いた額に分ける。会社ごとに、足すと上の表の「工場の費用」になる。返すのは、検算の差の範囲。"""
+    plant, once = page["factors"][at], page["once"]
+    book.head(["項目", "会社", "工場の費用の差", "うち一度だけ", "一度だけを除いた額", "検算：一度だけ＋除いた額", "検算：差（工場の費用の差との差）", "", "今月決めることの対象"])
+    first = book.row
+    for k in [*names_order(plant["by"]), "計"]:
+        whole = plant["total"] if k == "計" else plant["by"][k]
+        cut = once["total"] if k == "計" else once["by"].get(k, 0.0)
+        r, rest = book.row, _sum((whole, -cut))
+        item = f"factors[{at}].total" if k == "計" else f"factors[{at}].by.{k}"
+        part = "once.total" if k == "計" else f"once.by.{k}"
+        ours = "" if k in ("ADJ", "計") else "対象（除いた額が悪化）" if rest <= -0.5 else "対象でない（除くと悪化が残らない）"
+        book.add(["工場の費用", "合計" if k == "計" else names[k], whole, None if k == "ADJ" else cut, rest, Formula(f"=D{r}+E{r}", _sum((cut, rest))), Formula(f"=F{r}-C{r}", _sum((cut, rest, -whole))), None, ours], k == "計",
+                 items=[item, *([] if k == "ADJ" else [part]), f"calc:一度だけを除いた工場の費用（{k}）"])
+    return f"G{first}:G{book.row - 1}"
+
+
+def names_order(by):
+    return [k for k in ("1000", "2000", "3000", "4000", "ADJ") if k in by]
+
+
+SAME = (      # 同じ額が、2つ以上のシートに出るもの：(名前, もとの場所, 同じ額が出る場所)
+    ("着地見込み（基本）", "landing.common.基本.landing", ("bridge.budget.基本.landing", "bridge.to_common.landing", "previous.common.after", "talks.landing_before", "keep.rows[{mine}].landing", "ro.base")),
+    ("着地見込み（上振れ）", "landing.common.上振れ.landing", ("bridge.budget.上振れ.landing", "ro.up")),
+    ("着地見込み（下振れ）", "landing.common.下振れ.landing", ("bridge.budget.下振れ.landing", "ro.down")),
+    ("年間予算", "bridge.budget.基本.budget", ("bridge.budget.上振れ.budget", "bridge.budget.下振れ.budget", "bridge.official.budget")),
+    ("公式フォーキャスト", "bridge.official.official", ("bridge.to_common.official",)),
+    ("営業利益の、累計の予算との差", "derived.kpi_vs_budget.op", tuple(f"bridge.budget.{c}.gap" for c in CASES)),
+    ("リベートを契約どおりに計算し直した差", "bridge.budget.基本.deal", ("landing.common.基本.deal_in", "bridge.to_common.deal", "rules.deal.diff")),
+    ("グループ内の売買を在庫の表で計算し直した差", "bridge.budget.基本.stock", ("landing.common.基本.stock_in", "bridge.to_common.stock", "rules.stock.diff")),
+    ("着地に入れた為替", "bridge.budget.基本.fx", ("fx_in.total.基本", "bridge.to_common.fx")),
+    ("価格交渉の試算", "talks.effect", ("ro.chances[{deal}].effect",)),
+)
+
+
+def _same_sheet(book, page):
+    """同じ額がほかのシートでも同じかを、シートをまたぐ式で確かめる。出ている所は、一覧（notes）から探すので、もれない。"""
+    study, seen = page["keep"], {}
+    mine = next((i for i, r in enumerate(study["rows"]) if r["rate"] == study["rate"]), -1)
+    for x in book.notes.rows:
+        if x.get("sheet") and "formula" not in x:
+            seen.setdefault(x["item"], []).append((x["sheet"], x["cell"], x["raw"]))
+    deal = next((i for i, x in enumerate((page.get("ro") or {}).get("chances") or []) if x["id"] == "talks"), -1)
+    rows = []
+    for name, base, others in SAME:
+        try:
+            value = _at(page, base)
+        except (KeyError, IndexError, TypeError):
+            continue
+        places = [p for item in (base, *(o.format(mine=mine, deal=deal) for o in others)) for p in seen.get(item, [])]
+        if value is not None and len(places) > 1:
+            rows += [(name, value, base, place) for place in dict.fromkeys(places)]
+    book.sheet("シートの照合", "同じ額が、どのシートでも同じか", ["項目", "見るシート", "もとの額", "検算：そのシートの額", "検算：差（もとの額との差）"])
+    first = book.row
+    for name, value, base, (sheet, cell, raw) in rows:
+        r = book.row
+        book.add([name, sheet, value, Formula(f"='{sheet}'!{cell}", raw), Formula(f"=D{r}-C{r}", _sum((raw, -value)))], items=[base])
+    book.close([f"E{first}:E{book.row - 1}"])
+
+
 def _book(kit, notes):
     page, book, names = kit["page"], Book(kit, notes), _names(kit)
     common, now, budget = page["landing"]["common"], page["landing"]["now"], page["bridge"]["budget"]
     study, fx = page["keep"], _fx(page)
     rate = lambda v: f"{v * 100:g}%"  # noqa: E731
     old, new = rate(study["now_rate"]), rate(study["rate"])
-    book.sheet("着地とケース", f"年間の営業利益の{OUTLOOK}（着地見込み）", ["ケース", "着地（共通の式）", "年間予算", "予算との差（着地−予算）", "基本からの増減：続く割合", "基本からの増減：数量", "基本からの増減：材料", "基本からの増減：為替", "参考：今の式の着地", *(["為替を入れる前の着地（基本だけ）", "着地に入れた為替", "検算：差（入れる前＋為替−着地）"] if fx else []), "検算：基本の着地＋増減", "検算：差（この行の着地との差）", "検算：着地−予算−予算との差", "", "続く割合", "着地（その割合にしたとき）", "着地−予算（その割合にしたとき）", "過去の外れの大きさの平均"],
+    added = [(k, ja) for k, ja in ADDED if k in common["基本"]]
+    short = {"deal": "リベートの計算し直し", "stock": "在庫の表の計算し直し"}
+    inside = [*(["着地に入れた為替"] if fx else []), *(ja for _, ja in added)]      # 入れる前の着地に足すと、着地になる額
+    before_name = "為替" + ("・リベート・在庫" if added else "") + "を入れる前の着地（基本だけ）"
+    check_name = "検算：差（入れる前＋為替" + ("＋二つの差" if added else "") + "−着地）"
+    split = [*([before_name, *inside, check_name] if fx else inside)]
+    change = ["carry", "volume", "material", "fx", *(k for k, _ in added)]
+    book.sheet("着地とケース", f"年間の営業利益の{OUTLOOK}（着地見込み）", ["ケース", "着地（共通の式）", "年間予算", "予算との差（着地−予算）", "基本からの増減：続く割合", "基本からの増減：数量", "基本からの増減：材料", "基本からの増減：為替", *(f"基本からの増減：{short[k]}" for k, _ in added), "参考：今の式の着地", *split, "検算：基本の着地＋増減", "検算：差（この行の着地との差）", "検算：着地−予算−予算との差", "", "続く割合", "着地（その割合にしたとき）", "着地−予算（その割合にしたとき）", "過去の外れの大きさの平均"],
                "単位：百万円。画面と会議資料は億円。「基本からの増減」は、基本ケースの着地から、前提を変えたことで動いた額（基本は0）。右の表は、基本ケースの続く割合だけを動かした着地で、上振れ・下振れとは別のもの")
     if page.get("loose"):
         notes.file, notes.where = "xlsx", "着地とケース!A4"
@@ -1321,23 +1741,35 @@ def _book(kit, notes):
         book.rates = {rate(trial["rate"]): where + "rate"}
         right = [None, f"続く割合{rate(trial['rate'])}" + ("（基本）" if trial["rate"] == study["rate"] else ""), trial["landing"], trial["vs_budget"], "記録なし" if trial["miss"] is None else trial["miss"] * 100]
         right_items = [where + "landing", where + "vs_budget", *([] if trial["miss"] is None else [f"calc:{where}miss×100（億円を百万円に直す）"])]
+        col = get_column_letter
+        now_at = 5 + len(change)                               # 参考：今の式の着地の列
+        proof_at = now_at + len(split) + 1                     # 検算：基本の着地＋増減の列
         if j >= len(CASES):
-            book.add([None] * (15 if fx else 12) + right, items=right_items)
+            book.add([None] * (proof_at + 3) + right[1:], items=right_items)
             continue
         c = CASES[j]
         r, d = common[c], page["derived"]["landing_vs_budget"][c]
-        whole = _sum((common["基本"]["landing"], r["carry"], r["volume"], r["material"], r["fx"]))
+        whole = _sum((common["基本"]["landing"], *(r[k] for k in change)))
         put, add = [], []
-        if fx:                                  # 為替を入れる前と、入れた額。足すと着地になる
+        parts = [*([("fx", fx.total[c].value, fx.total[c].path)] if fx else []), *((k, r[k + "_in"], f"landing.common.{c}.{k}_in") for k, _ in added)]
+        if fx:                                  # 入れる前と、入れた額。足すと着地になる
             first = c == "基本"                  # 上振れ・下振れの「為替を除いた着地」は、以前の版の上振れ・下振れと意味が違うので並べない
-            put = [fx.before[c].value if first else None, fx.total[c].value, Formula(f"=J{i}+K{i}-B{i}", _sum((fx.before[c].value, fx.total[c].value, -r["landing"]))) if first else None]
-            add = [*([fx.before[c].path] if first else []), fx.total[c].path]
-        side_ = "M" if fx else "J"
-        book.add([c, r["landing"], budget[c]["budget"], d, r["carry"], r["volume"], r["material"], r["fx"], now[c], *put, Formula(f"=B${top}+SUM(E{i}:H{i})", whole), Formula(f"={side_}{i}-B{i}", _sum((whole, -r["landing"]))), Formula(f"=B{i}-C{i}-D{i}", _sum((r["landing"], -budget[c]["budget"], -d)))] + right,
-                 items=[f"landing.common.{c}.landing", f"bridge.budget.{c}.budget", f"derived.landing_vs_budget.{c}", *(f"landing.common.{c}.{k}" for k in ("carry", "volume", "material", "fx")), f"landing.now.{c}", *add, *right_items])
-    book.close([f"L{top}:L{book.row - 1}", f"N{top}:O{book.row - 1}"] if fx else [f"K{top}:L{book.row - 1}"])
+            start_, end_ = col(now_at + 1), col(now_at + 1 + len(parts))
+            put = [fx.before[c].value if first else None, *(v for _, v, _ in parts), Formula(f"=SUM({start_}{i}:{end_}{i})-B{i}", _sum((fx.before[c].value, *(v for _, v, _ in parts), -r["landing"]))) if first else None]
+            add = [*([fx.before[c].path] if first else []), *(path for _, _, path in parts)]
+        else:
+            put, add = [v for _, v, _ in parts], [path for _, _, path in parts]
+        side_ = col(proof_at)
+        moved = {k: Formula(f"={col(now_at + 2 + a)}{i}-{col(now_at + 2 + a)}${top}", r[k]) for a, (k, *_) in enumerate(parts)} if fx else {}
+        if any(abs(v - (common["基本"][k + "_in"] if k != "fx" else fx.total["基本"].value) - r[k]) > 1e-6 for k, v, _ in parts):
+            raise ValueError(f"基本からの増減が、着地に入れた額の差と合いません：{c}")
+        book.add([c, r["landing"], budget[c]["budget"], d, *(moved.get(k, r[k]) for k in change), now[c], *put, Formula(f"=B${top}+SUM(E{i}:{col(4 + len(change))}{i})", whole), Formula(f"={side_}{i}-B{i}", _sum((whole, -r["landing"]))), Formula(f"=B{i}-C{i}-D{i}", _sum((r["landing"], -budget[c]["budget"], -d)))] + right,
+                 items=[f"landing.common.{c}.landing", f"bridge.budget.{c}.budget", f"derived.landing_vs_budget.{c}", *(f"landing.common.{c}.{k}" for k in change if k not in moved), f"landing.now.{c}", *add, *right_items])
+    end_ = 5 + len(change) + len(split)                        # 検算の基本の着地＋増減の、手前の列
+    diffs = [f"{get_column_letter(end_ + 2)}{top}:{get_column_letter(end_ + 3)}{book.row - 1}"]
+    book.close([*([f"{get_column_letter(end_)}{top}:{get_column_letter(end_)}{book.row - 1}"] if fx else []), *diffs])
     notes.file, notes.where = "xlsx", f"着地とケース!A{book.row + 1}"
-    book.foot("参考の「今の式の着地」は、以前からの月次報告と同じ計算。続く割合は、" + "、".join(f"{c}{notes.percent(f'now_assumptions.{c}.carry', page['now_assumptions'][c]['carry'])}" for c in CASES) + "。右端の「過去の外れの大きさ」は、終わった年度の締めごとの、着地と年間実績の差の絶対値。プラスとマイナスを打ち消し合わせずに平均した。" + ("「基本からの増減：為替」は、そのケースに入れた為替と、基本に入れた為替の差。会社別・通貨別の内訳は、基本ケースだけ（「為替」のシート）。" if fx else ""))
+    book.foot("参考の「今の式の着地」は、以前からの月次報告と同じ計算。続く割合は、" + "、".join(f"{c}{notes.percent(f'now_assumptions.{c}.carry', page['now_assumptions'][c]['carry'])}" for c in CASES) + "。右端の「過去の外れの大きさ」は、終わった年度の締めごとの、着地と年間実績の差の絶対値。プラスとマイナスを打ち消し合わせずに平均した。" + ("「基本からの増減：為替」は、そのケースに入れた為替と、基本に入れた為替の差。会社別・通貨別の内訳は、基本ケースだけ（「為替」のシート）。" if fx else "") + ("「リベートの計算し直し」「在庫の表の計算し直し」も、そのケースの着地に入る額と、基本に入る額の差。中身は「会計の決まり」のシート。" if added else "") + ("順番が逆：上振れ、基本、下振れの大きさの順が崩れている。逆にした行は、上の「基本からの増減」の符号を見る。" if (page.get("rules") or {}).get("order") else ""))
     _case_note(book, notes, page)
     book.rates = {new: "keep.rate", old: "keep.now_rate"}
 
@@ -1357,15 +1789,18 @@ def _book(kit, notes):
         return first, r
     for c in CASES:
         b, B, half = budget[c], f"bridge.budget.{c}.", page["case_bridge"][c]
+        more = [(k, ja) for k, ja in ADDED if k in b]
+        left_out = ("（為替と、下の二つの差を除く）" if more else "（為替を除く）") if fx else ("（下の二つの差を除く）" if more else "")
         if c == "基本":
-            going = [("このまま続く分", b["carry"], B + "carry", "残りの月の、着地見込み−予算" + ("（為替を除く）" if fx else ""))]
+            going = [("このまま続く分", b["carry"], B + "carry", "残りの月の、着地見込み−予算" + left_out)]
         else:                                   # 続く割合で変わる分と、数量・材料・為替の前提を動かした分は、別の行にする
-            going = [("続く分（続く割合を変えた分まで）", half["continued"], f"case_bridge.{c}.continued", "残りの月の、着地見込み（続く割合だけを変えたもの）−予算" + ("（為替を除く）" if fx else "")), ("数量・材料の影響" if fx else "数量・材料・為替の影響", half["premise"], f"case_bridge.{c}.premise", "残りの月の、着地見込み（前提をすべて変えたもの）−（続く割合だけを変えたもの）" + ("。為替を除く" if fx else ""))]
+            going = [("続く分（続く割合を変えた分まで）", half["continued"], f"case_bridge.{c}.continued", "残りの月の、着地見込み（続く割合だけを変えたもの）−予算" + left_out), ("数量・材料の影響" if fx else "数量・材料・為替の影響", half["premise"], f"case_bridge.{c}.premise", "残りの月の、着地見込み（前提をすべて変えたもの）−（続く割合だけを変えたもの）" + ("。為替を除く" if fx else "") + ("。リベートと在庫の二つの差も除く" if more else ""))]
             left = page["derived"]["unexplained"][c]
             if abs(left) > 0.01:                # 分けた2つで説明できない分は、ほかの行に入れずに残す
                 going.append(("説明できていない差", left, f"derived.unexplained.{c}", "残りの月の差から、上の2行を引いた残り"))
         if fx:
             going.append(("為替", b["fx"], B + "fx", "着地に入れた為替の全部。会社別・通貨別の内訳は、基本ケースだけ（「為替」のシート）"))
+        going += [(ja, b[k], B + k, {"deal": "今までの一律の率との差。プラスでも、リベートを払わないという意味ではない", "stock": "在庫の増減の額ではない。多くは、為替が効く時期と、会社ごとの予算のレートの違い"}[k]) for k, ja in more]
         first, r = bridge(f"予算まで（{c}）", [("予算", b["budget"], B + "budget", "年間予算"), ("既に出た差", b["gap"], B + "gap", f"締めた月（第1〜{n}期）の、実績−予算"), *going], "着地", b["landing"], B + "landing", "締めた月の実績＋残りの月の着地見込み")
         book.row -= 1
         i = book.row
@@ -1378,7 +1813,7 @@ def _book(kit, notes):
         O = "bridge.official."
         bridge(f"予算から{FORECAST}", [("予算", of["budget"], O + "budget", "年間予算"), ("締めた月の差", of["closed"], O + "closed", f"締めた月の、{official}−予算"), ("残りの月の差", of["rest"], O + "rest", f"残りの月の、{official}−予算")], FORECAST, of["official"], O + "official", official)
     if tc:
-        T, versions = "bridge.to_common.", {"fx": "着地に入れた為替の全部。公式フォーキャストの中の為替は、分けていない", "actualize": f"締めた月の、最新の実績−{official}", "carry": f"残りの月の、月平均で{new}続くとした見込み−{official}（どちらも予算との差）", "once": "残りの月に続けない分。一度だけの費用の月平均に、残りの月数と続く割合を掛け、プラスとマイナスを反対にした額",
+        T, versions = "bridge.to_common.", {"deal": "残りの月の、今までの一律の率との差", "stock": "残りの月の、在庫の表で計算し直した差。在庫の増減の額ではない", "fx": "着地に入れた為替の全部。公式フォーキャストの中の為替は、分けていない", "actualize": f"締めた月の、最新の実績−{official}", "carry": f"残りの月の、月平均で{new}続くとした見込み−{official}（どちらも予算との差）", "once": "残りの月に続けない分。一度だけの費用の月平均に、残りの月数と続く割合を掛け、プラスとマイナスを反対にした額",
                                             **{k: f"残りの月の、{w}の差（共通の式−月平均で{new}続くとした見込み）" for k, w in (("volume", "数量"), ("price", "単価"), ("rebate", "リベート"))}}
         bridge(f"{FORECAST}から着地見込み", [(FORECAST, tc["official"], T + "official", official)] + [(ja, tc[k], T + k, versions[k]) for k, ja in _have(BRIDGE, tc)], "着地見込み（基本）", tc["landing"], T + "landing", "締めた月の実績＋残りの月の着地見込み（共通の式）")
     if previous:
@@ -1388,13 +1823,21 @@ def _book(kit, notes):
             bridge(f"前回から（{ja}）", [("前回", q["before"], Q + "before", "前回の締めで作った、年間の試算"), ("新しく締めた月", pick(q["closed"]), Q + "closed" + more, "新しく締めた月の、今回の実績−前回の見込み"), ("残りの月", pick(q["rest"]), Q + "rest" + more, "残りの月の、今回の見込み−前回の見込み")], "今回", q["after"], Q + "after", "今回の締めで作った、年間の試算")
         for key, ja in (("closed", "新しく締めた月"), ("rest", "残りの月")):
             q, Q = previous["common"][key], f"previous.common.{key}."
-            how = {"volume": "（今回の数量−前回の数量）×（前回の単価−前回の1個あたり変動費）", "price": "今回の数量×（今回の単価−前回の単価）", "rebate": "前回見込んだ値引・リベート−今回の値引・リベート", "varcost": "−（今回の数量−予算の数量）×（今回の1個あたり変動費−前回）", "fx": "実績に入った為替−前回見込んだ為替" if key == "closed" else "今回見込んだ為替−前回見込んだ為替", "other": "合計から、上の行をすべて引いた残り"}
+            how = {"volume": "（今回の数量−前回の数量）×（前回の単価−前回の1個あたり変動費）", "price": "今回の数量×（今回の単価−前回の単価）", "rebate": "前回見込んだ値引・リベート−今回の値引・リベート", "varcost": "−（今回の数量−予算の数量）×（今回の1個あたり変動費−前回）", "fx": "実績に入った為替−前回見込んだ為替" if key == "closed" else "今回見込んだ為替−前回見込んだ為替", **{k: "前回その月に見込んだ差の、反対の符号の額（実績は、ほかの行に入っている）" if key == "closed" else "今回見込んだ差−前回見込んだ差" for k, _ in ADDED}, "other": "合計から、上の行をすべて引いた残り"}
             bridge(f"前回からの内訳（{ja}）", [(name, q[k], Q + k, how[k]) for k, name in _have(SPLIT, q) if k != "total"], "合計", q["total"], Q + "total", f"{ja}の、" + ("今回の実績−前回の見込み" if key == "closed" else "今回の見込み−前回の見込み"))
+    rules = page.get("rules") or {}
+    beside = [*([("今年度のリベートの総額（計上済み＋これから）", rules["deal"]["year_total"], "rules.deal.year_total", "リベートの額そのもの。上の「計算し直した差」とは別")] if rules.get("deal") else []),
+              *([("消去だけの額（在庫に残る内部の利益の増減）", rules["stock"]["elimination"], "rules.stock.elimination", "プラスは利益が増える。在庫の表の差の中に入っている"), ("決算の月のずれの分", rules["stock"]["lag"], "rules.stock.lag", "在庫の表の差の中に入っている。足し直さない")] if rules.get("stock") else [])]
+    if beside:
+        book.head(["参考", "項目", "金額", "", "", "説明"])
+        for ja, v, item, why in beside:
+            book.add(["橋の行ではない", ja, v, None, None, why], items=[item])
     book.close(checks)
 
     _ro_sheet(book, notes, names, page)
     if fx:
         _fx_sheet(book, notes, names, fx)
+    _rules_sheets(book, names, page)
 
     book.sheet("指標", f"第1〜{n}期の累計", ["指標", "実績", "予算", "前年", "実績−予算", "実績−前年", "検算：実績−予算との差", "検算：実績−前年との差"], "単位：百万円（材料費率は%、差はポイント。回転日数は日）。画面と会議資料は億円")
     top = book.row
@@ -1425,7 +1868,11 @@ def _book(kit, notes):
                      items=[*(f"factors[{i}].by.{k}" for k in keys), f"factors[{i}].total", *(["derived.kpi_vs_budget.op"] if name == "合計" else [])])
     r, cells = book.row, [page["derived"]["op_by"][k] for k in keys]
     book.add(["合計", *cells, gap, Formula(f"=SUM(B{r}:F{r})", _sum(cells)), Formula(f"=H{r}-G{r}", _sum((*cells, -gap)))], True, items=[*(f"derived.op_by.{k}" for k in keys), "derived.kpi_vs_budget.op"])
-    book.close([f"I{first}:I{r}", f"N{first}:N{last}"])
+    checks = [f"I{first}:I{r}", f"N{first}:N{last}"]
+    at = next((i for i, f in enumerate(page["factors"]) if f["key"] == "plant"), None)
+    if at is not None and page["factors"][at]["total"] is not None:
+        checks.append(_plant_rows(book, page, names, at, first + at))
+    book.close(checks)
 
     book.sheet("取引先と製品", "売価の差（実績−予算。取引先と製品）", ["行の種類", "会社", "取引先", "製品", "売価の差", "検算：内訳の合計", "検算：差（この行との差）"])
     price, rows = next(i for i, f in enumerate(page["factors"]) if f["key"] == "price"), []
@@ -1450,20 +1897,33 @@ def _book(kit, notes):
     book.close([f"G{first}:G{last}"])
 
     talks = page["talks"]
-    book.sheet("価格交渉の試算", "価格の再交渉の試算（未合意、基本ケース）", ["会社", "取引先", "効果（未合意）", "検算：明細からの再計算額", "検算：差（合計の行との差）"])
+    by_deal = {(x[0], x[1]): (i, x) for i, x in enumerate(talks.get("by_deal") or [])}      # [会社, 取引先, 増える売上, リベートの差, 効果, 段階が変わるか]
+    book.sheet("価格交渉の試算", "価格の再交渉の試算（未合意、基本ケース）", ["会社", "取引先", "効果（未合意）", "検算：明細からの再計算額", "検算：差（この行との差）", *(["増える売上", "増えるリベート（差し引く）", "段階が変わるか"] if by_deal else [])])
     n = page["meta"]["closed_months"]
     notes.file, notes.where = "xlsx", "価格交渉の試算!A4"
-    book.lead(f"前提：未合意の試算。全取引先と合意し、これから交渉できる期間の売価不足の{notes.percent('talks.recover', talks['recover'])}を取り戻す（仮定）。{_talks_from(page, n, True)}。値上げで注文の数量が減る影響は入れていない。値引・リベートは、会社の平均の率による推計。着地には足していない。")
+    book.lead(f"前提：未合意の試算。全取引先と合意し、これから交渉できる期間の売価不足の{notes.percent('talks.recover', talks['recover'])}を取り戻す（仮定）。{_talks_from(page, n, True)}。値上げで注文の数量が減る影響は入れていない。交渉にかかる費用も入れていない（未算定）。" + ("値引・リベートは、取引先ごとの契約（架空）の段階と率で計算し直し、値上げで増える分を差し引いた（効果＝増える売上−増えるリベート）。金額は予算のレートの円。" if by_deal else "値引・リベートは、会社の平均の率による推計。") + "着地には足していない。")
     first = book.row
     for i, (e, c, v) in sorted(enumerate(talks["by_customer"]), key=lambda r: -r[1][2]):
-        book.add([names[e], c, v], items=[f"talks.by_customer[{i}][2]"])
+        row = book.row
+        if by_deal:
+            k, x = by_deal[e, c]
+            book.add([names[e], c, v, Formula(f"=F{row}-G{row}", _sum((x[2], -x[3]))), Formula(f"=D{row}-C{row}", _sum((x[2], -x[3], -v))), x[2], x[3], "変わる" if x[5] else "変わらない"], items=[f"talks.by_customer[{i}][2]", f"talks.by_deal[{k}][2]", f"talks.by_deal[{k}][3]"])
+        else:
+            book.add([names[e], c, v], items=[f"talks.by_customer[{i}][2]"])
     r, whole = book.row, _sum(x[2] for x in talks["by_customer"])
-    book.add(["全件の合計", "", talks["effect"], Formula(f"=SUM(C{first}:C{r - 1})" if r > first else "=0", whole), Formula(f"=D{r}-C{r}", _sum((whole, -talks["effect"])))], True, items=["talks.effect"])
+    total = ["全件の合計", "", talks["effect"], Formula(f"=SUM(C{first}:C{r - 1})" if r > first else "=0", whole), Formula(f"=D{r}-C{r}", _sum((whole, -talks["effect"])))]
+    if by_deal:
+        both = [_sum(x[k] for _, x in by_deal.values()) for k in (2, 3)]
+        if abs(both[1] - talks["deal_cost"]) > 1e-6:
+            raise ValueError("取引先ごとの増えるリベートの合計が、画面の値と合いません")
+        total += [Formula(f"=SUM({c}{first}:{c}{r - 1})" if r > first else "=0", v) for c, v in zip("FG", both)]
+    book.add(total, True, items=["talks.effect"])
+    each = [f"E{first}:E{r - 1}"] if by_deal and r > first else []
     book.head(["項目", "", "金額", "検算：上の行からの再計算額", "検算：差（この行との差）"])
     s = book.row                                    # 着地、試算どおりの着地、予算、足りない額の順に並べ、上の行から検算する
     before, after, plan, short = talks["landing_before"], talks["landing_after"], budget["基本"]["budget"], talks["short_after"]
     book.add(["着地（対策なし）", "", before], items=["talks.landing_before"])
-    book.add(["試算どおりの着地（着地＋効果）", "", after, Formula(f"=C{s}+C{r}", _sum((before, talks["effect"]))), Formula(f"=D{s + 1}-C{s + 1}", _sum((before, talks["effect"], -after)))], items=["talks.landing_after"])
+    book.add(["試算どおりの着地（予算のレートで見た、交渉後の参考の着地＝着地＋効果）", "", after, Formula(f"=C{s}+C{r}", _sum((before, talks["effect"]))), Formula(f"=D{s + 1}-C{s + 1}", _sum((before, talks["effect"], -after)))], items=["talks.landing_after"])
     book.add(["年間予算", "", plan], items=["bridge.budget.基本.budget"])
     book.add(["予算に足りない額（予算−試算どおりの着地。マイナスは上回る額）", "", short, Formula(f"=C{s + 2}-C{s + 1}", _sum((plan, -after))), Formula(f"=D{s + 3}-C{s + 3}", _sum((plan, -after, -short)))], items=["talks.short_after"])
     goal = (page["derived"].get("official_short") or {}).get("effect")
@@ -1471,13 +1931,24 @@ def _book(kit, notes):
         aim, i = page["bridge"]["official"]["official"], book.row
         book.add([FORECAST, "", aim], items=["bridge.official.official"])
         book.add([f"{FORECAST}に足りない額（{FORECAST}−試算どおりの着地。マイナスは上回る額）", "", goal, Formula(f"=C{i}-C{s + 1}", _sum((aim, -after))), Formula(f"=D{i + 1}-C{i + 1}", _sum((aim, -after, -goal)))], items=["derived.official_short.effect"])
+    if talks.get("landing_outlook") is not None:
+        i = book.row
+        book.add(["参考：見通しのレートで測った、価格の再交渉の効果", "", talks["effect_outlook"]], items=["talks.effect_outlook"])
+        book.add(["参考：見通しのレートで見た、交渉後の着地（着地＋上の効果）", "", talks["landing_outlook"], Formula(f"=C{s}+C{i}", _sum((before, talks["effect_outlook"]))), Formula(f"=D{i + 1}-C{i + 1}", _sum((before, talks["effect_outlook"], -talks["landing_outlook"])))], items=["talks.landing_outlook"])
     late = talks.get("late")
     book.add(["日本・米国の開始が遅れた場合の効果" + ("" if late is None else f"（日本・米国は現地{talks['late_month']}月から、中国・メキシコは現地{talks['start_month']}月のまま）"), "", "この締めでは出さない" if late is None else late], items=[] if late is None else ["talks.late"])
     notes.file, notes.where = "xlsx", f"価格交渉の試算!A{book.row}"
     book.add([f"これから交渉できる期間の売価不足を{notes.percent('取り戻す割合の上限', 1.0)}取り戻した場合の効果（開始の月など、ほかの前提は同じ）", "", talks["full"]], items=["talks.full"])
     if talks.get("effect_outlook") is not None:
         book.add(["参考：見通しのレートで計算した場合の効果（上の効果の額は、予算のレートで計算）", "", talks["effect_outlook"]], items=["talks.effect_outlook"])
-    book.close([f"E{r}", f"E{s + 1}", f"E{s + 3}", *([f"E{i + 1}"] if goal is not None else [])])
+    if talks.get("below_zero"):
+        book.add(["リベートの段階を超えて、効果がマイナスになる取引先：" + "、".join(f"{names[x[0]]}の取引先 {x[1]}" for x in talks["below_zero"])])
+    only = ((page.get("rules") or {}).get("shortfall") or {}).get("outlook_only")
+    if only:
+        book.add(["見通しのレートだけで不足になる取引先は、効果に入っていない：" + "、".join(f"{names[x[0]]}の取引先 {x[1]}" for x in only)])
+    book.close([f"E{r}", f"E{s + 1}", f"E{s + 3}", *([f"E{i + 1}"] if goal is not None else []), *each])
+
+    _same_sheet(book, page)
 
     book.sheet("事実カード", "事実カード（資料と画面の文のもと）", ["番号", "指標", "対象", "期間", "比較相手", "値", "単位", "向き", "計算方法", "状態", "元の仕訳との照合"], "単位：カードごとの「単位」の列。画面と会議資料の金額は億円（もとは百万円）")
     book.lead("「データ確認済み」は、提出のもれと、勘定の合計を確かめた印。元の仕訳との照合とは別。照合していないもの：" + "、".join(page["meta"].get("unchecked", [])) + "。これを使う数字は、右端の列に書いた。")
@@ -1526,6 +1997,7 @@ MONTH = re.compile(r"(\d{4})年(\d{1,2})月")
 SKIP = re.compile(r"\d{4}年度|第\d+(?:〜\d+)?(?:期|四半期)|(?<!\d)翌?\d+(?:月)?〜翌?\d+月|(?<!\d)\d+月|(?<!\d)\d+か月|(?:取引先|製品) ?\d{6,8}(?!\d)|F\d{3}(?!\d)|資料の番号 [0-9a-f]{8}|(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)")
 # 文の中の、会社の数・区分の数・式の定数など。［書き方, 項目の名前, 値］。書き方に合う数字だけを、決まりの値つきで一覧に載せる
 CONSTANTS = [(re.compile(a), b, c) for a, b, c in (
+    (r"(?<=過去)3年(?=の実績)", "判定の理由に書いた年数（架空）", 3),
     (r"(?<!\d)4社", "連結する会社の数", 4), (r"(?<!\d)7区分", "外部から買う材料の区分の数（設計書 付録A1）", 7), (r"(?<!\d)6要因", "連結調整ほかを除く要因の数（設計書 付録A2）", 6), (r"(?<!\d)7要因", "要因の数（設計書 付録A2）", 7),
     (r"× 365(?!\d)", "1年の日数（設計書 付録A1）", 365), (r"÷ 12(?!\d)", "1年の月数（設計書 付録A1）", 12), (r"× 100(?!\d)", "%に直す定数", 100), (r"(?<![\d.])1 −|(?<=− )1(?=）)", "割合の全体", 1), (r"(?<![\d.])1個", "1個あたりの単位", 1),
     (r"(?<![\d.])1(?=ドル|元(?!の)|ペソ|通貨)", "通貨の1単位", 1), (r"(?<![\d.])1円(?:の円安|(?=上がる))", "感応度の幅（円）", 1), (r"1つ(?=だけを動かした額)", "動かす前提の数", 1), (r"小数2桁", "表の表示の桁", 2), (r"小数1桁", "図とExcelの表示の桁", 1), (r"(?<!\d)4行", "合計から引く行の数", 4), (r"(?<!\d)2行", "残りの月の差から引く行の数", 2), (r"左端は0(?![\d.])", "棒の左端", 0), (r"縦の線が0円", "0円の位置", 0), (r"効果が0の", "効果のない取引先", 0), (r"連結調整は0", "連結調整がない要因", 0), (r"取引先は0", "不足がない取引先の効果", 0), (r"基本は0", "基本ケースの増減", 0))]
@@ -1760,6 +2232,8 @@ def _source(kit: dict, item: str):
         whole = _source(kit, f"calc:事実カード {m[1]}")
         unknown = [c["id"] for c in kit["cards"] if c.get("parent") == m[1] and c["key"]["metric"] == "unknown"]
         return whole - sum(_source(kit, f"calc:事実カード {i}") for i in {*_lines(kit, m[1]), *unknown})
+    if m := re.fullmatch(r"要点（(一度だけを除いた工場の費用（\w+）)）", name):
+        return _source(kit, "calc:" + m[1])
     if m := re.fullmatch(r"要点（(.+)）", name):
         return _source(kit, ("calc:" if "×100" in m[1] else "") + m[1].removeprefix("page."))
     if m := re.fullmatch(r"(.+)×100(?:（億円を百万円に直す）)?", name):
@@ -1776,6 +2250,9 @@ def _source(kit: dict, item: str):
         return _split_total(page, m[1])
     if m := re.fullmatch(r"照合していないレートの年月（(\d+)・(\d+)）", name):
         return _ym(MONTH.findall(page["fx_in"]["checked"]["unconfirmed"][int(m[1])]["why"])[int(m[2])])
+    if m := re.fullmatch(r"一度だけを除いた工場の費用（(\w+)）", name):
+        plant = next(f for f in page["factors"] if f["key"] == "plant")
+        return plant["total"] - page["once"]["total"] if m[1] == "計" else plant["by"][m[1]] - page["once"]["by"].get(m[1], 0.0)
     if m := re.fullmatch(r"対象の会社の額（(\w+)・(\d{4})）", name):
         return _burden(page, m[1])[m[2]]
     if m := re.fullmatch(r"定数（(.+)）", name):
@@ -1804,6 +2281,16 @@ def _source(kit: dict, item: str):
     return _at(page, name)
 
 
+def _judged(ws, ref: str) -> str:
+    """文字を返す式（IF）を、ます目の値から決め直す。知らない式は例外になる。"""
+    text = ws[ref].value
+    if m := re.fullmatch(r'=IF\(([A-Z]+\d+)>([\d.]+),"([^"]*)","([^"]*)"\)', text):
+        return m[3] if _worked(ws, m[1]) > float(m[2]) else m[4]
+    if m := re.fullmatch(r'=IF\(([A-Z]+\d+)=([A-Z]+\d+),"([^"]*)","([^"]*)"\)', text):
+        return m[3] if _judged(ws, m[1]) == _judged(ws, m[2]) else m[4]
+    raise ValueError(text)
+
+
 def _worked(ws, ref: str):
     """検算の式を、ます目の値から計算し直す。使うのは、足し算・引き算・SUM・SUMIFS だけ。ほかの式は例外になる。"""
     value = ws[ref].value
@@ -1813,17 +2300,24 @@ def _worked(ws, ref: str):
     if text == "0":                                          # 足す行が1つもないとき
         return total
     cells = lambda area: [c for line in ws[area] for c in line]  # noqa: E731
-    term = re.compile(r'([+-]?)(?:SUM\(([A-Z]+\d+:[A-Z]+\d+)\)|SUMIFS\(([^()]*)\)|([A-Z]+\d+))')
+    term = re.compile(r'([+-]?)(?:SUM\(([A-Z]+\d+:[A-Z]+\d+)\)|SUMIFS\(([^()]*)\)|COUNTIF\(([^()]*)\)|\x27([^\x27]+)\x27!([A-Z]+\d+)|([A-Z]+\d+))')
     if "".join(m[0] for m in term.finditer(text)) != text:
         raise ValueError(value)
-    for sign, area, picked, one in term.findall(text):
+    said = lambda c: _judged(ws, c.coordinate) if c.data_type == "f" else c.value  # noqa: E731
+    for sign, area, picked, counted, other, there, one in term.findall(text):
         if area:
             part = math.fsum(_worked(ws, c.coordinate) for c in cells(area))
         elif picked:
             target, *rules = picked.split(",")
             rules = [(cells(area), want[1:-1] if want[0] == '"' else ws[want].value) for area, want in zip(rules[::2], rules[1::2])]
-            keep = [all(marks[i].value == want for marks, want in rules) for i in range(len(cells(target)))]
+            fits = lambda c, want: _worked(ws, c.coordinate) > float(want[1:]) if isinstance(want, str) and want[:1] == ">" else said(c) == want  # noqa: E731
+            keep = [all(fits(marks[i], want) for marks, want in rules) for i in range(len(cells(target)))]
             part = math.fsum(_worked(ws, c.coordinate) for c, ok in zip(cells(target), keep) if ok)
+        elif counted:
+            area, want = counted.split(",")
+            part = sum(said(c) == want[1:-1] for c in cells(area))
+        elif other:                                          # ほかのシートのます目
+            part = _worked(ws.parent[other], there)
         else:
             part = _worked(ws, one)
         total += -part if sign == "-" else part
@@ -1849,7 +2343,8 @@ def _fx_sums(page: dict) -> list:
     for k, total in (("parts", "part_total"), ("currency", "currency_total")):
         rows += [(f"{k}.{x}の会社の合計", v.values(), f[total][x]) for x, v in f[k].items()] + [(f"{k}の{e}の合計", [v[e] for v in f[k].values()], f["by"][e]) for e in f["by"]]
     rows += [(f"取引のレートの中身（{e}）", v.values(), f["parts"]["tx"][e]) for e, v in f["tx_split"].items()]
-    rows += [(f"{c}の、入れる前＋為替", (f["before"][c], f["total"][c]), f["after"][c]) for c in CASES] + [(f"{c}の、予算までの橋の為替", (line[c]["fx"],), f["total"][c]) for c in CASES]
+    put = lambda c: [page["landing"]["common"][c].get(k, 0.0) for k in ("deal_in", "stock_in", "more_in")]  # noqa: E731     着地に入る二つの差（と、製品の付かない売上）
+    rows += [(f"{c}の、入れる前＋為替＋二つの差", (f["before"][c], f["total"][c], *put(c)), f["after"][c]) for c in CASES] + [(f"{c}の、予算までの橋の為替", (line[c]["fx"],), f["total"][c]) for c in CASES]
     rows += [(f"1ドルあたりの{c}が、予算より何%高いか", ((x["budget"] / x["rate"] - 1) * 100,), x["stronger"] * 100) for c, x in f["per_usd"].items()]
     rows += [(f"感応度（{k}）の会社の合計", f["sensitivity_by"][k].values(), v) for k, v in f["sensitivity"].items()]
     rows += [(f"前回からの差（{x}）の内訳", [v for k, v in line_.items() if k != "total"], line_["total"]) for x in ("closed", "rest") for line_ in [((page.get("previous") or {}).get("common") or {}).get(x)] if line_]
@@ -1878,8 +2373,9 @@ def _ro_sums(page: dict) -> list:
             a, z, _ = _keep_track(page, _keep_rate(page, keep))["all"]
         except (KeyError, ValueError) as error:              # 照合では落とさず、合わない所として返す
             return side + [f"続く割合の行を、過去の外れと突き合わせられない：{error}"]
-        want = "過去は、当たった回が多い" if a > z else "過去は五分五分" if a == z else "過去は、当たらなかった回が多い"
-        side += [] if keep["odds"] == want else [f"起こりやすさの言葉が、過去の回数と違う：「{keep['odds']}」（近かった回は{a}、基本が近かった回は{z}）"]
+        told = re.search(r"のほうが近かったのは(\d+)回、\d+%[もは](\d+)回", keep["why"])      # 起こりやすさは「未確認」とし、過去の比べは回数だけを書く
+        if keep["odds"] != "未確認" or not told or (int(told[1]), int(told[2])) != (a, z):
+            side.append(f"起こりやすさの言葉か、過去の回数が違う：「{keep['odds']}」（近かった回は{a}、基本が近かった回は{z}）")
     return side + [f"リスクと機会の足し算が合わない：{name}（{_sum(v):.4f}と{want:.4f}）" for name, v, want in rows if not abs(_sum(v) - want) <= 0.01]
 
 
@@ -1929,6 +2425,40 @@ def _against_page(kit: dict, rows: list, book) -> list:
     return found
 
 
+def _who(kit: dict, prs, book) -> list:
+    """取引先の番号の照合。番号は金額ではないので、画面のデータの並びと、会社・番号・金額の組で比べる。"""
+    page, names, found = kit["page"], _names(kit), []
+    talks, extra, rules = page.get("talks") or {}, page["derived"], page.get("rules") or {}
+    tag = re.compile(r"取引先\s*(\d{6})")
+    if talks.get("by_customer"):
+        want = [f"{names[talks['by_customer'][i][0]]}・取引先{talks['by_customer'][i][1]}" for i in extra["talks_top"]]
+        tables = [[r.cells[0].text for r in s.table.rows] for slide in prs.slides for s in slide.shapes if s.has_table and s.table.cell(0, 0).text.startswith("取引先（効果")]
+        if [[x for x in t if tag.search(x)] for t in tables] != [want]:
+            found.append("価格の再交渉の枚の、取引先の並びが、画面のデータと違う")
+    firms = {c: names[e] for e, c, *_ in talks.get("by_customer") or []}
+    if firms:
+        for number, place, text in _places(prs):
+            for m in re.finditer(r"([^\s、。・（：]+?)の?(?:・|、)?取引先\s*(\d{6})", text):
+                if m[2] not in firms or not (m[1].endswith(firms[m[2]]) or not any(m[1].endswith(n) for n in names.values())):
+                    found.append(f"スライド{number}・{place}：会社と取引先の番号が合わない「{m[0]}」")
+    big = (page.get("ro") or {}).get("big")
+    if big and not any(big["name"] in text for number, place, text in _places(prs) if not place.startswith("ノート")):
+        found.append("打撃が大きい取引先の名前が、画面のデータと違う")
+    lines = [x["text"] for x in kit["points"]["lines"]]
+    tail = re.compile(r"（F\d{3}(?:・F\d{3})*）$")
+    said = [(place.startswith("ノート"), tail.sub("", text.replace("\v", "").replace("\n", ""))) for number, place, text in _places(prs) if number == 1 and tail.search(text)]
+    shown, rest = [x[1:] for noted, x in said if not noted], [x for noted, x in said if noted]      # 枚に載せた行と、入りきらずにノートへ回した行。つなぐと、画面の要点の全部になる
+    if shown + rest != lines or len(shown) < min(4, len(lines)):
+        found.append("1枚目の要点の文が、画面のデータと違う")
+    rank = [(names[e], c) for e, c, _ in sorted(talks.get("by_customer") or [], key=lambda r: -r[2])]
+    for sheet, rows in (("価格交渉の試算", rank), ("契約ごとの明細", [(names[x["entity"]], x["customer"]) for x in (rules.get("deal") or {}).get("rows") or []]),
+                        ("二通りのレートの不足額", [(names[x["entity"]], x["customer"]) for x in (rules.get("shortfall") or {}).get("rows") or []])):
+        if rows and sheet in book.sheetnames:
+            if [(book[sheet].cell(6 + i, 1).value, book[sheet].cell(6 + i, 2).value) for i in range(len(rows))] != rows:
+                found.append(f"{sheet}：会社と取引先の並びが、画面のデータと違う")
+    return found
+
+
 def mismatches(kit: dict, rows: list, pptx_path: str, xlsx_path: str) -> list:
     """保存した2つのファイルを読み直し、一覧と違う所をすべて返す。場所・符号・単位・数・出てくる回数を、元の値から作り直した表示と比べる。一覧の元の値は、画面のデータとも比べる。"""
     found, listed, cells, words = [], {}, {}, {}
@@ -1965,13 +2495,17 @@ def mismatches(kit: dict, rows: list, pptx_path: str, xlsx_path: str) -> list:
         found.append("すでに起きていることの「未提出」の文が、2枚目と画面のデータで合わない")
     found += [f"{where}・{place}：一覧の「{x['text']}」が、資料にない" for (where, place), more in listed.items() if place for x in more]
     book, values = load_workbook(xlsx_path), load_workbook(xlsx_path, data_only=True)
+    found += _who(kit, Presentation(pptx_path), book)
     if sum(c.value == NO_BAKED for sheet in book for line in sheet.iter_rows() for c in line) != none:
         found.append("すでに起きていることの「未提出」の文が、Excelと画面のデータで合わない")
     for sheet in book:
         for line in sheet.iter_rows():
             for c in line:
                 key = (sheet.title, c.coordinate)
-                if c.data_type in ("n", "f") and c.value is not None:
+                if c.data_type == "f" and str(c.value).startswith("=IF("):
+                    if values[sheet.title][c.coordinate].value != _judged(sheet, c.coordinate):
+                        found.append(f"{sheet.title}!{c.coordinate}")
+                elif c.data_type in ("n", "f") and c.value is not None:
                     x, v = cells.pop(key, None), values[sheet.title][c.coordinate].value
                     if x is None or not isinstance(v, (int, float)) or abs(v - x["raw"]) > 1e-6 or c.number_format != x["format"] or (c.value if c.data_type == "f" else None) != x.get("formula") or not _same_as_list(TOKEN.findall(x["text"])[0], x):
                         found.append(f"{sheet.title}!{c.coordinate}")
@@ -1993,11 +2527,39 @@ def build(kit: dict, pptx_path: str, xlsx_path: str, list_path: str) -> None:
         raise ValueError("資料に要る行が、画面のデータに見つからない。どこかの値が、ほかの値と合っていない") from error
     set_places(kit, notes.rows, prs)
     add_constants(kit, notes, prs, book.wb)
-    prs.save(pptx_path)
-    book.save(xlsx_path)
-    if kit["page"]["status"]["state"] != "hold":
-        lost = mismatches(kit, notes.rows, pptx_path, xlsx_path)
-        if lost:
-            raise ValueError("数字の一覧と、保存した資料が合いません：" + "、".join(lost[:5]))
-    with open(list_path, "w", encoding="utf-8") as f:
-        json.dump(notes.rows, f, ensure_ascii=False, indent=1)
+    finals, rooms = [os.path.abspath(p) for p in (pptx_path, xlsx_path, list_path)], []
+    try:                                                     # 一時の名前で書き、照合に通ってから正式な名前にする
+        for path in finals:
+            rooms.append(tempfile.mkdtemp(prefix=".作成中_", dir=os.path.dirname(path)))
+        drafts = [os.path.join(room, os.path.basename(path)) for room, path in zip(rooms, finals)]
+        prs.save(drafts[0])
+        book.save(drafts[1])
+        if kit["page"]["status"]["state"] != "hold":
+            lost = mismatches(kit, notes.rows, drafts[0], drafts[1])
+            if lost:
+                raise ValueError("数字の一覧と、保存した資料が合いません：" + "、".join(lost[:5]))
+        with open(drafts[2], "w", encoding="utf-8") as f:
+            json.dump(notes.rows, f, ensure_ascii=False, indent=1)
+        _publish(drafts, finals)
+    finally:
+        for room in rooms:
+            shutil.rmtree(room, ignore_errors=True)
+
+
+def _publish(drafts: list, finals: list) -> None:
+    """一時の名前のファイルを正式な名前にする。途中で1つでも替えられなければ、前のファイルに戻して止まる。"""
+    done = []                                                # ［正式な名前, 前のファイルの控え（なければ None）］
+    try:
+        for draft, final in zip(drafts, finals):
+            old = draft + ".前" if os.path.exists(final) else None
+            if old:
+                os.replace(final, old)
+            done.append((final, old))
+            os.replace(draft, final)
+    except BaseException:
+        for final, old in reversed(done):
+            if old:
+                os.replace(old, final)
+            elif os.path.exists(final):
+                os.remove(final)
+        raise

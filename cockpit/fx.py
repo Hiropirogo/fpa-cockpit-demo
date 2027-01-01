@@ -2,10 +2,10 @@
 """着地に入れる為替の計算。calc.py が、残りの月の利益をこの部品で計算し直し、予算レートの円で計算した額との差を「為替」として1本だけ足す。
 
 式は、設計書の「A3-F 着地の為替」。金額は百万円。会社・通貨・レートの表は fx_table.json だけに置く。
-契約リベート・在庫の表による連結調整・製品の付かない売上は、切り替えだけを持つ（calc.SETTINGS。既定は切）。
-必要なレートか通貨が1つでも欠けた・おかしいときは、着地を計算しない（fx_check.Hold）。別の値で代えない。検査は fx_check.py にある。
+契約リベートとグループ内の在庫は、設計書の「付録F 会計の決まり」のとおり。入れるかどうかは calc.SETTINGS の rebate と cons。契約リベートの計算は rebates.py、在庫の表はこのファイルの inside_rest にある。
+必要なレート・通貨・契約・計上・在庫の明細が1つでも欠けた・おかしいときは、着地を計算しない（fx_check.Hold）。別の値で代えない。検査は fx_check.py にある。計算してみて初めて分かるものだけ、ここで止める。
 """
-import math, os, warnings
+import copy, functools, math, os, warnings
 from collections import defaultdict
 
 import calc
@@ -17,21 +17,18 @@ _WHO = fx_check.companies(TABLE)
 CCY = {e: v["currency"] for e, v in _WHO.items()}
 LEAD = {e: v["lead"] for e, v in _WHO.items()}
 HOME = next((e for e, v in _WHO.items() if v["currency"] == "JPY"), None)
-BUYER = TABLE["buyers"] if isinstance(TABLE.get("buyers"), dict) else {}
+BUYER = TABLE["buyers"] if isinstance(TABLE.get("buyers"), dict) else {}      # ふだんの表のもの（talks.py・shortfall.py も使う）。Model の中では、渡された表の buyers（Model.buyers）を使う
 STAGE = {"parts": 0.5, "wip": 0.2, "fg": 0.3}            # 在庫の3段階の割合（仮定）。在庫の表を使うときだけ
-NOTE = "仮の決まり。会計の専門家は未確認"
+TINY = 1e-6                      # 在庫の数量の、計算の誤差とみなす幅（個）。この幅までのマイナスは0とみなす
+NOTE = "本人が承認した決まり。会計の専門家は未確認"
 RULES = {
-    "over_month": "first",       # 1 計上しすぎたリベートを戻す月： first＝締めていない最初の月（企業会計基準第29号 第74項） ／ last＝契約の最後の月
-    "over_rate": "posting",      # 2 過不足を直すときのレート： posting＝見積りが変わった月のレート ／ booked＝当初に計上したときのレート（差は営業外）。どちらでも、営業利益の差額を並べて出す
-    "cross_year": "split",       # 3 年度をまたぐ契約： split＝今年度の売上の分だけ ／ all＝契約の残り全部を今年度に
-    "profit_rate": "receipt",    # 4 グループ内の利益を円に固定するレート： receipt＝受け入れた月 ／ forecast＝見通しのレートで評価し直す
-    "rebate": "contract",        # 契約リベートを入れるとき（calc.SETTINGS の rebate）だけに使う
-    "loose_sale": "keep",        # 製品の付かない売上（2025年度第1期の日本 −1.5億円）： keep＝続く差に入れる（今のまま） ／ once＝一度きりとして外す（本人が決める）
+    # 本人が2026-12-31に承認した決まり（付録F）のうち、在庫の表が使うもの。会計の専門家は未確認。
+    # 契約リベートの決まり（差額は締めていない最初の月にまとめて入れる、売り終わった分の直しは売ったときのレート、年度をまたぐ契約は今年度に引き渡した分と前年度の分の直しだけ）は rebates.py がいつもそのとおりに計算し、切り替えはない
+    "profit_rate": "receipt",    # グループ内の利益を円に固定するレート： receipt＝売ったとき（買う会社に届いたとみなす月）のレートで固定し、グループの外に売れるまで変えない ／ forecast＝見通しのレートで評価し直す（採らなかった案。比べるときだけ）
+    "loose_sale": "keep",        # 製品の付かない売上（2025年度第1期の日本 −1.5億円）： keep＝続く差に入れる（本人の2026-12-31の決定） ／ once＝一度きりとして外す（比べるときだけ）
     # ここから下は、反例の点検で足した決まり（2026-12-28）。後ろの値にすると、直す前の計算に戻る
     "fixed_months": "known",     # 中国・メキシコの残りの月のうち、もう過ぎた暦の月： known＝その月の実際のレート ／ flat＝見通しのレート（反例13）
-    "material_base": "consol",     # 材料の割合の分母： same＝割合を掛ける相手（外部の売上明細の標準原価） ／ consol＝連結の標準原価（反例15）
-    "case_sign": "group",        # 続く割合の向き： company＝会社×（数量・単価・そのほか）ごとの、続く額の符号 ／ item＝取引先×製品ごと ／ group＝連結の差1つ（反例04）
-    "fx_side": "weak_yen",       # 為替のケースの向き： better＝利益が増える方を上振れに ／ weak_yen＝いつも円安を上振れに（反例11）
+    "material_base": None,       # 材料の割合の分母（反例15）。None＝calc.SETTINGS の material_base に従う。割合を決めるのは calc._prep_body だけ
 }
 # 見通しのレート（全社で1つ。市場のレートで、会社の決算の月とは別）
 #   calendar＝締めの暦の月（基本） ／ company＝元・ペソだけ、会社が最後に締めた月（9月締めなら6月）のドルに対する率 × 直近のドル
@@ -45,16 +42,22 @@ M = 1e6
 month_of = fx_check.month_of
 
 
-def missing_rates(data, year, n, table=None, outlook=None):
-    """この締めの着地（と、前回との差）に要るのに、欠けている・おかしいレートと通貨。[{"entity", "currency", "kind", "months", "why"}]。なければ []。例外にしない。
-    為替を入れない設定（試験用）なら []。1つでもあれば、着地を出さずに保留にする。"""
+def missing_rates(data, year, n, table=None, outlook=None, rebate=None, cons=None):
+    """この締めの着地（と、前回との差）に要るのに、欠けている・おかしいレート・通貨・明細と、計算の途中で止まる理由。[{"entity", "currency", "kind", "months", "why"}]。なければ []。例外にしない。
+    為替を入れない設定（試験用）なら []。1つでもあれば、着地を出さずに保留にする。
+    rebate・cons は、契約リベート・在庫を着地に入れるか。渡さなければ calc.SETTINGS のとおり。入れるときだけ、その明細を調べる。"""
     if not calc.SETTINGS["fx"]:
         return []
     t = (calc.SETTINGS["table"] if calc.SETTINGS["table"] is not None else TABLE) if table is None else table
     how, seen, out = calc.SETTINGS["outlook"] if outlook is None else outlook, set(), []
+    used = {k: bool(calc.SETTINGS[k] if v is None else v) for k, v in (("rebate", rebate), ("cons", cons))}
     for m in (n, *((n - 1,) if n > 3 else ())):
         try:
-            found = fx_check.problems(data, t, year, m, how, t is TABLE, BROKEN if t is TABLE else None)
+            found = fx_check.problems(data, t, year, m, how, t is TABLE, BROKEN if t is TABLE else None, **used)
+            if m == 12 and not found:                    # 見込む月がないので、画面の着地見込みは作らない
+                found = [{"entity": "", "currency": "", "kind": "計算", "months": [], "why": "12か月が全部締まった年度なので、着地見込みはない（年度の実績が着地）"}]
+            elif any(used.values()) and not found:
+                found = _stops(data, t, year, m, how, used, m == n)
         except Exception as error:  # noqa: BLE001  形の壊れ方が思いがけなくても、着地は出さない
             found = [{"entity": "", "currency": "", "kind": "表", "months": [], "why": f"レートの表を調べられない（{type(error).__name__}）"}]
         for r in found:
@@ -64,13 +67,35 @@ def missing_rates(data, year, n, table=None, outlook=None):
     return out
 
 
-def check_detail(data, detail, y, n):
-    """着地に使う切り替え（契約リベート・在庫の表）の明細の検査。(リベートを簡易にする会社, 在庫の表がそろったグループ内の組, 知らせ)。レートの検査は fx_check。"""
-    notices, no_rebate = [], set()
+def _stops(data, table, y, n, outlook, used, whole=True):
+    """明細の検査は通ったのに、計算の途中で止まる理由（使用量や販売数量が0の組、売上の見込みがマイナスの契約など）。どんな止まり方でも理由にして返し、画面を保留にする。
+    調べるのは、画面が使う組だけ（使わない組が計算できなくても、締めは正しい）：基本、続く割合の表、1つずつ動かす行、3つのケース。whole が偽なら、基本だけ（前回の締め）。
+    基本は着地まで計算する。ほかの組は、ケースで止まり方が変わる所だけを Model.fragile で見て、止まりうる組だけ着地まで計算する。"""
+    o = {**calc.SETTINGS, **used}
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            m = Model(data, table, y, n, outlook, {"loose_sale": o["loose_sale"]}, passed=used)
+        m.landing(calc.K_BASE, **used)
+        rows = [(k, 0.0, 0.0, 0.0) for k in sorted({*calc.KEEP.values(), *calc.KEEP_TRIALS, *calc.KEEP_BAND})] if whole else []
+        for case, (volume, material, usd) in calc.SHIFT.items() if whole else ():
+            rows += [(calc.K_BASE, volume, 0.0, 0.0), (calc.K_BASE, 0.0, material, 0.0), (calc.K_BASE, 0.0, 0.0, usd)]
+            if any(m.fragile(k, volume, material, u, **used) for k in calc.KEEP.values() for u in (0.0, usd)):      # どちらの割合でも止まらなければ、向きを決めなくてよい
+                k = calc._case_k({"settings": o, "memo": {}, "fx": m}, case)
+                rows += [(k, volume, material, 0.0), (k, volume, material, usd)]
+        for k, volume, material, usd in dict.fromkeys(rows):
+            if m.fragile(k, volume, material, usd, **used):
+                m.landing(k, volume=volume, material=material, usd=usd, **used)
+    except fx_check.Hold as hold:
+        return hold.reasons
+    except Exception as error:  # noqa: BLE001  思いがけない止まり方でも、着地は出さない
+        why = str(error) if type(error) is ValueError else f"着地の計算が、途中で止まった（{type(error).__name__}）"
+        return [{"entity": "", "currency": "", "kind": "計算", "months": [], "why": why}]
+    return []
 
-    def tell(e, kind, why):
-        notices.append({"entity": e, "name": calc.NAMES[e], "kind": kind, "why": why, "treat": "簡易（今の共通の式）"})
 
+def late_companies(data, y, n):
+    """締めが遅れている会社があれば、止める。その月は、締めた月に数えられない（反例13）。"""
     here, planned = defaultdict(float), defaultdict(float)
     for e, fy, p, v, l, a in data["pl"]:
         if fy == y and p <= n and e in ES and l in calc.OP:
@@ -79,70 +104,30 @@ def check_detail(data, detail, y, n):
             elif v == "PLN":
                 planned[e, p] += abs(a)
     late = [(e, p) for (e, p), v in sorted(planned.items()) if v and not here[e, p]]
-    if late:                                             # 締めが遅れている会社があれば、その月は締めた月に数えない（反例13）
+    if late:
         raise ValueError("実績が届いていない会社があります：" + "、".join(f"{calc.NAMES[e]}の第{p}期" for e, p in late) + f"。全社がそろった第{min(p for _, p in late) - 1}期までで計算してください")
-    ded = defaultdict(float)
-    for e, fy, p, v, l, a in data["pl"]:
-        if fy == y and p <= n and v == "ACT" and l == "REV_DED" and e in ES:
-            ded[e] -= a * M
-    for e in ES:
-        live = {c["customer"] for c in detail.get("contracts") or [] if c["entity"] == e and c["start"][0] <= y <= c["end"][0]}
-        books = [b for b in detail.get("booked") or [] if b[0] == y and b[1] <= n and b[2] == e]
-        why = ["契約が1本もない"] if not live else []
-        if abs(sum(b[5] for b in books) - ded[e]) > 1000:
-            why.append(f"計上の明細の合計が、損益と合わない（差{sum(b[5] for b in books) - ded[e]:,.0f}円）")
-        numbers = {c["no"] for c in detail.get("contracts") or []}
-        lost = sorted({b[3] for b in books if len(b) < 9 or b[8] not in numbers})
-        if live and lost:
-            why.append(f"計上の契約の番号が、契約の表にない取引先：{'、'.join(lost)}")
-        for cust in sorted(live):                        # 年度の途中で終わる契約の、次の契約（反例07）
-            span = [c for c in detail["contracts"] if c["entity"] == e and c["customer"] == cust]
-            open_ = [p for p in range(1, 13) if not any(tuple(c["start"]) <= (y, p) <= tuple(c["end"]) for c in span)]
-            if open_:
-                why.append(f"{cust}の第{open_[0]}期からの契約がない")
-            for c in span:
-                if c["start"][0] < y <= c["end"][0] and c["ccy"] != "JPY" and any(r[1] == y - 1 for r in data["pvm"]) and c["ccy"] not in ((detail.get("rates") or {}).get(str(y - 1)) or {}).get(e, {}):
-                    why.append(f"{cust}の前の年度の{c['ccy']}のレートがない")
-        if why:
-            no_rebate.add(e)
-            tell(e, "契約リベート", " ／ ".join(why))
-    pairs, months = set(), {m["period"]: m["series"] for m in detail.get("inventory") or [] if m["year"] == y and m["period"] <= n}
-    for c, w in BUYER.items():
-        for e in sorted({x[0] for x in data["pvm"] if x[1] == y and x[4] == c}):
-            need = {(x[2], f"{e}|{c}|{x[3]}") for x in data["pvm"] if x[1] == y and x[0] == e and x[4] == c and x[5] == "ACT" and x[2] <= n}
-            lost = [k for k in need if k[1] not in months.get(k[0], {})] + [p for p in range(1, n + 1) if p not in months]
-            why = [f"在庫の表が{len(lost)}か所足りない"] if lost else []
-            if why:
-                for x in (e, w):
-                    tell(x, f"連結調整（{calc.NAMES[e]}→{calc.NAMES[w]}）", " ／ ".join(why))
-            else:
-                pairs.add(f"{e}|{c}")
-    return no_rebate, pairs, notices
 
 
 class Model:
-    def __init__(self, data, detail, y, n, outlook=OUTLOOK, rules=None):
+    def __init__(self, data, detail, y, n, outlook=OUTLOOK, rules=None, passed=None):
+        """passed は、同じ引数で fx_check.problems をいま通したばかりのときだけ渡す（{"rebate", "cons"}）。同じ検査を繰り返さない。"""
         unknown = set(rules or {}) - set(RULES)
         if unknown:
             raise ValueError(f"知らない決まりです：{unknown}")
         self.d, self.y, self.n = data, y, n
         self.rule = {**RULES, **(rules or {})}
+        self.rule["material_base"] = self.rule["material_base"] or calc.SETTINGS["material_base"]
         self.notices, self.closed_year = [], n == 12
-        if n == 12:                                      # 全部締まった年度：見込む月がないので、実績だけを返す
-            self.final = actual_year(data, y)
-            self.after_close = late_rebates(data, detail, y)
-            if self.after_close:                         # 反例18：着地（実績）には入れず、並べて出す
-                self.notices.append({"entity": "", "name": "グループ", "kind": "契約リベート", "treat": "着地には入れない（締めた後に分かった差額。翌年度の最初の月にも同じ額を予定する）",
-                                     "why": f"契約どおりの額と計上の差 {math.fsum(v for _, v in self.after_close):,.1f}百万円"})
+        if n == 12:                                      # 全部締まった年度：見込む月がないので、実績だけを返す（契約リベートと在庫の額は入れない）。明細は closed で、使うときに読む
+            self.final, self.det = actual_year(data, y), detail
             return
         calc._check(data, y, n)                          # 本体と同じ締め月数の検査（3〜11）
         self.done, self.rest = range(1, n + 1), range(n + 1, 13)
-        lost = fx_check.problems(data, detail, y, n, outlook, detail is TABLE, BROKEN if detail is TABLE else None)
-        if lost:
-            raise fx_check.Hold(lost)
-        self.no_rebate, self.pairs, self.notices = check_detail(data, detail, y, n)
-        checked = calc._inspect(data, y, n, official=False)
-        self.b0 = self.b = calc._prep_body(checked)           # b0 は本体のまま。b は、材料の割合の分母をそろえたもの
+        self.outlook, self.ready = outlook, self._ready(data, detail, y, n, outlook) if passed is None else {q for q, on in passed.items() if on}      # ready は、検査を通った明細
+        late_companies(data, y, n)
+        checked = {**calc._inspect(data, y, n, official=False), "material_base": self.rule["material_base"]}
+        self.b0 = self.b = calc._prep_body(checked)      # 為替などを入れない側（b0）と入れる側（b）で、同じ材料の割合を使う
+        self.buyers = detail["buyers"] if isinstance(detail.get("buyers"), dict) else BUYER
         self.det, self.rt, self.table = detail, (detail.get("rates") or {}).get(str(y)) or {}, detail.get("tx") or {}
         self.pl = defaultdict(float)
         for e, fy, p, v, l, a in data["pl"]:
@@ -150,16 +135,12 @@ class Model:
                 self.pl[e, p, v, l] += a
         self.local = {(r[0], r[2]): r[4] for r in data["scen_m"] if r[1] == y and r[3] == "op_local" and r[2] <= n}
         self.rows = [r for r in data["pvm"] if r[1] == y and (r[5] == "PLN" or r[2] <= n)]
-        base = math.fsum(r[9] for r in self.rows if r[5] == "ACT" and r[4] not in BUYER)
-        if self.rule["material_base"] == "same" and base:
-            self.b = calc._prep_body({**checked, "s": checked["s"] * -math.fsum(self.pl["CONS", p, "ACT", "C_STD"] for p in self.done) / base})
         self.x = {e: -math.fsum(r[4] for r in data["costvar"] if r[0] == e and r[1] == y and r[2] == 1 and r[3] == "標準原価改定") for e in ES}
-        self.months = [{**m, "series": {k: v for k, v in m["series"].items() if k.rsplit("|", 1)[0] in self.pairs}} for m in detail.get("inventory") or [] if m["year"] == y and m["period"] <= n]
         # 製品の付かない売上（損益の外部売上 − 売上明細）。大きいものだけ
         self.loose = {}
         for e in ES:
             for p in self.done:
-                v = self.pl[e, p, "ACT", "REV_EXT"] - math.fsum(r[7] for r in self.rows if r[0] == e and r[2] == p and r[5] == "ACT" and r[4] not in BUYER)
+                v = self.pl[e, p, "ACT", "REV_EXT"] - math.fsum(r[7] for r in self.rows if r[0] == e and r[2] == p and r[5] == "ACT" and r[4] not in self.buyers)
                 if abs(v) >= LOOSE:
                     self.loose[e, p] = v
         self.live = None                                 # None＝全部の通貨。集合を入れると、その通貨だけを動かす（内訳用）
@@ -167,16 +148,103 @@ class Model:
         for x in self.notices:
             warnings.warn(f"{x['name']}の{x['kind']}は{x['treat']}：{x['why']}", stacklevel=2)
 
+    @functools.cached_property
+    def months(self):
+        """締めた月の在庫の表。{期: {組: 系列}}。並び順に頼らず、年度・期で取る。行がない月は、動きも在庫もない月。在庫を入れないときは読まない。"""
+        rows = {(m["year"], m["period"]): m["series"] for m in self.det.get("inventory") or [] if isinstance(m, dict) and isinstance(m.get("series"), dict)}
+        return {p: rows.get((self.y, p), {}) for p in self.done}
+
     def tx(self, e, c):
         return self.table[f"{e}|{c}"]
 
     def traded(self, z):
-        """為替を計算するグループ内の売買の行か。売る会社と買う会社の、レートと取引の通貨だけで決める（在庫の表は見ない）。"""
-        return z[4] in BUYER
+        """グループ内の売買の行か。"""
+        return z[4] in self.buyers
 
-    def inside(self, z):
-        """在庫の表と為替がそろった、グループ内の売買の行か。連結調整を在庫の表で動かすときだけに使う。"""
-        return z[4] in BUYER and f"{z[0]}|{z[4]}" in self.pairs
+    @staticmethod
+    def _ready(data, detail, y, n, outlook):
+        """レートの検査。落ちたら止める。設定（calc.SETTINGS）で着地に入れる明細は、一度にまとめて調べる（同じレートの検査を繰り返さないため）。
+        まとめた検査に落ちたら、レートだけで調べ直す。明細の側が理由なら、ここでは止めず、着地に入れるとき（check）に止める。{検査を通った明細}。"""
+        look = lambda **used: fx_check.problems(data, detail, y, n, outlook, detail is TABLE, BROKEN if detail is TABLE else None, **used)  # noqa: E731
+        used = {q: True for q in ("rebate", "cons") if calc.SETTINGS[q]}
+        try:
+            if used and not look(**used):
+                return set(used)
+        except Exception:  # noqa: BLE001  明細の形が壊れていても、切っているなら関係ない。レートの側の誤りなら、下で同じ誤りが出る
+            pass
+        lost = look()
+        if lost:
+            raise fx_check.Hold(lost)
+        return set()
+
+    def turned(self, outlook=None, **rules):
+        """見通しのレートと決まりだけを替えた Model（内訳と感応度のため）。表とデータは同じなので、読み直さず、検査もやり直さない（替えるレートは、検査を通った見通しから作ったもの）。元の Model は変えない。"""
+        m = copy.copy(self)
+        m.notices, m.live, m.rule = [], None, {**self.rule, **rules}
+        assert m.rule["material_base"] == self.rule["material_base"]      # 材料の割合は、作るときに決まる
+        if outlook is not None and outlook != self.outlook:
+            m.outlook, m.f0 = outlook, m._outlook(outlook)
+        return m
+
+    def check(self, rebate, cons):
+        """着地に入れる明細（契約・計上・在庫）の検査（付録FのF8）。1つでもおかしければ、着地を出さずに止める。"""
+        want = {q for q, on in (("rebate", rebate), ("cons", cons)) if on} - self.ready
+        if want:
+            pinned = self.det is TABLE
+            found = fx_check.problems(self.d, self.det, self.y, self.n, self.outlook, pinned, BROKEN if pinned else None, rebate="rebate" in want, cons="cons" in want)
+            if found:
+                raise fx_check.Hold(found)
+            self.ready |= want
+
+    def __setattr__(self, name, value):
+        """計算の元になる中身（b・rows・det など）を入れたり差し替えたりしたら、控えを捨てる。写し（copy.copy）を直しても、元の Model の控えは使わず、汚しもしない。"""
+        object.__setattr__(self, name, value)
+        if name not in ("live", "rule", "ready", "notices"):      # live と rule は、once の鍵に入っている。あとの2つは、計算に使わない
+            self.__dict__["memo"] = {}
+            for kept in ("months", "inner", "shelf", "gone"):
+                self.__dict__.pop(kept, None)
+
+    def once(self, name, *key, make):
+        """同じ前提の計算は1回だけにする。控え（memo）は、この Model の中だけ。表やデータを替えたら Model を作り直すので、古い結果は残らない。
+        鍵には、途中で替えられる決まり（rule）と、動かす通貨（live）も入れる。"""
+        key = name, *key, None if self.live is None else frozenset(self.live), *self.rule.values()
+        if key not in self.memo:
+            self.memo[key] = make()
+        return self.memo[key]
+
+    @functools.cached_property
+    def inner(self):
+        """グループ内の売買の行。(締めた月の実績, 残りの月の予算)。"""
+        rows = [z for z in self.rows if self.traded(z)]
+        return [z for z in rows if z[5] == "ACT"], [z for z in rows if z[5] == "PLN" and z[2] > self.n]
+
+    def closed(self, rebate):
+        """全部締まった年度の、着地の外に並べる参考の額。{"after_close": 締めた後に分かった差額, "estimated": そのうち、翌年度の見込みを含む契約の番号, "waiting": 判定待ち, "failed": 検査に落ちた理由, "notices"}。
+        estimated の契約は翌年度まで続き、率が翌年度の見込みで決まるので、額がまだ変わりうる。waiting の value は、計算できなければ None（理由は why）。
+        契約・計上の検査に落ちたら、参考の額は出さない（None）。実績の着地には関係しない。リベートを入れないときは、明細を読まない。"""
+        out = {"after_close": None, "estimated": None, "waiting": None, "failed": [], "notices": []}
+        if not rebate:
+            return out
+        tell = lambda treat, why: out["notices"].append({"entity": "", "name": "グループ", "kind": "契約リベート", "treat": treat, "why": why})  # noqa: E731
+        try:
+            found = (fx_check.stale(self.det, True, False) if self.det is TABLE else []) or fx_check.details(self.d, self.det, self.y, self.n, True, False)
+            if found:
+                raise fx_check.Hold(found)
+            import rebates
+            after, wait = rebates.after_close(self.d, self.det, self.y), rebates.waiting(self.d, self.det, self.y)
+            guess = [x for x in after if x[0] in rebates.estimated(self.det, self.y)]
+        except fx_check.Hold as hold:
+            out["failed"] = hold.reasons
+        except Exception as error:  # noqa: BLE001  思いがけない止まり方でも、実績の着地は出す
+            out["failed"] = [{"entity": "", "currency": "", "kind": "計算", "months": [], "why": f"参考の額の計算が、途中で止まった（{type(error).__name__}）"}]
+        else:
+            out.update(after_close=after, estimated=[x[0] for x in guess], waiting=wait)
+            if after:
+                tell("着地には入れない（締めた後に分かった差額。翌年度の締めで、契約ごとに計算し直す）", f"契約どおりの額と計上の差 {math.fsum(x[1] for x in after):,.1f}百万円"
+                     + (f"。うち、翌年度の見込みを含み、まだ変わりうる契約（{'、'.join(x[0] for x in guess)}）の分が{math.fsum(x[1] for x in guess):,.1f}百万円" if guess else ""))
+        if out["failed"]:
+            tell("明細の検査に落ちたので、締めた後に分かった差額と判定待ちの額は出さない。実績の着地は変わらない", "／".join(r["why"] for r in out["failed"]))
+        return out
 
     # --- レート -----------------------------------------------------------
     def _outlook(self, how):
@@ -219,14 +287,19 @@ class Model:
     def moves(self, c):
         return self.live is None or c in self.live
 
+    @functools.cached_property
+    def gone(self):
+        """締めの暦の月までに、もう過ぎた月。{(会社, 期): 暦の月}。"""
+        return {(e, p): m for e in ES for p in range(1, 13) for m in (month_of(self.y, p, LEAD[e]),) if m <= month_of(self.y, self.n)}
+
     def F(self, e, c, fx, move_, p=None):
         """残りの月 p のレート。中国・メキシコの、もう過ぎた暦の月は、市場の実際のレート（ケースでも動かさない）。"""
         if c == "JPY":
             return 1.0
         if not self.moves(c):
             return self.B(e, c)
-        if fx and p and LEAD[e] and self.rule["fixed_months"] == "known" and month_of(self.y, p, LEAD[e]) <= month_of(self.y, self.n):
-            return self.det["market"][month_of(self.y, p, LEAD[e])][c]
+        if fx and p and LEAD[e] and self.rule["fixed_months"] == "known" and (e, p) in self.gone:
+            return self.det["market"][self.gone[e, p]][c]
         if not fx or self.f0.get("own"):
             return self.B(e, c) * (1 + move_ if fx else 1)
         return self.f0[c] * (1 + move_)
@@ -236,8 +309,8 @@ class Model:
         return self.local[e, p] if fx and self.moves(CCY[e]) else self.op(e, "ACT", p) / self.B(e, CCY[e])
 
     def r(self, e, rebate):
-        """連動割合。契約で計算する会社は0。"""
-        return 0.0 if rebate and e not in self.no_rebate else self.b["r"][e]
+        """連動割合。契約リベートを入れるときは、全部の会社で0（付録FのF4）。"""
+        return 0.0 if rebate else self.b["r"][e]
 
     def units(self, z):
         """グループ内の売買の、取引の通貨の額（実績）。"""
@@ -246,18 +319,24 @@ class Model:
 
     def bought(self, z):
         """グループ内の仕入れの額（買う会社の通貨）。取引の通貨の額を、買う会社のレートで直す。"""
-        e, w, p = z[0], BUYER[z[4]], z[2]
+        e, w, p = z[0], self.buyers[z[4]], z[2]
         t = self.tx(e, z[4])
         if z[5] == "ACT":
             return self.units(z) * self.A(w, t, p) / self.A(w, CCY[w], p)
         return z[7] / self.B(e, t) * self.B(w, t) / self.B(w, CCY[w])
 
     def op(self, e, v, p):
-        return math.fsum(self.pl[e, p, v, l] for l in calc.OP)
+        if ("op", e, v, p) not in self.memo:
+            self.memo["op", e, v, p] = math.fsum(self.pl[e, p, v, l] for l in calc.OP)
+        return self.memo["op", e, v, p]
 
     # --- 締めた月：そのほかの差 --------------------------------------------
     def other(self, fx, rebate, cons):
         """そのほかの差。会社の分は会社の通貨、連結だけの分は円。{会社: 額}, 円の額。"""
+        out, gap = self.once("other", bool(fx), bool(rebate), bool(cons), make=lambda: self._other(fx, rebate, cons))
+        return dict(out), gap
+
+    def _other(self, fx, rebate, cons):
         b, out = self.b if fx or rebate or cons else self.b0, {}
         for e in ES:
             c0, bc = CCY[e], self.B(e, CCY[e])
@@ -268,7 +347,7 @@ class Model:
                 parts += [-v / self.A(e, c0, p, fx) for (who, p), v in self.loose.items() if who == e]
             for p in self.done:
                 a0 = self.A(e, c0, p, fx)
-                if rebate and e not in self.no_rebate:                               # 計上済みの控除は、契約の側で1回だけ扱う
+                if rebate:                               # 計上済みの控除は、契約の側で1回だけ扱う
                     parts.append(-self.pl[e, p, "ACT", "REV_DED"] / a0)
                 elif p > b["q"]:                         # 未計上の控除
                     parts.append(-b["r"][e] * self.pl[e, p, "ACT", "REV_EXT"] / a0)
@@ -287,14 +366,13 @@ class Model:
                     for p, (q, s, k) in item["act"].items():
                         sale = s / self.B(e, t) * self.A(e, t, p, fx) / self.A(e, c0, p, fx)
                         parts.append(-(sale * (1 - r - b["f"][e]) - k * b["s"] / bc))
-            if fx:                                       # グループ内の売買の為替（売る会社と買う会社の両方）
-                for z in self.rows:
-                    if z[5] == "ACT" and self.traded(z) and not (cons and self.inside(z)):
-                        t = self.tx(z[0], z[4])
-                        if z[0] == e:
-                            parts.append(-(self.units(z) * self.A(e, t, z[2]) / self.A(e, c0, z[2]) - z[8] / bc))
-                        if BUYER[z[4]] == e:
-                            parts.append(self.bought(z) - z[8] / self.B(z[0], t) * self.B(e, t) / bc)
+            if fx and not cons:                          # グループ内の売買の為替（売る会社と買う会社の両方）。在庫を入れるときは、在庫の表から出すので0
+                for z in self.inner[0]:
+                    t = self.tx(z[0], z[4])
+                    if z[0] == e:
+                        parts.append(-(self.units(z) * self.A(e, t, z[2]) / self.A(e, c0, z[2]) - z[8] / bc))
+                    if self.buyers[z[4]] == e:
+                        parts.append(self.bought(z) - z[8] / self.B(z[0], t) * self.B(e, t) / bc)
             out[e] = parts
         # 連結の実績は、会社の通貨の利益 × その月のレートの合計から作られている。円の損益（pl）との差は換算の仕方の差なので、続く分に入れない
         yen_ = lambda e, p: self.earned(e, p, fx) * self.A(e, CCY[e], p, fx)
@@ -304,273 +382,282 @@ class Model:
                 out[e].append(-v)
             gap -= self.eliminated()
             hand = [self.pl["CONS", p, "ACT", "S_OTH"] - math.fsum(self.pl[e, p, "ACT", "S_OTH"] for e in ES) for p in self.done]
-            gap -= math.fsum(v for v in hand if abs(v) >= 1)                   # 手動の消去（2025年度第9期の30百万円）は一度だけとみなす
+            gap -= math.fsum(v for v in hand if abs(v) >= 1)                   # 手動の消去（絶対値が1百万円以上の月の額。2025年度第9期の30百万円だけ）は、一度だけとみなす
         return {e: math.fsum(v) for e, v in out.items()}, gap
 
     def eliminated(self):
-        """締めた月の消去（百万円）。在庫の表がそろった組の、期首の残る利益 − 期末の残る利益 ＝ 払い出した利益 − 受け入れた利益。"""
-        return math.fsum((s["out"][1] - s["out"][2]) - (s["recv"][1] - s["recv"][2]) for m in self.months for s in m["series"].values()) / M
+        """締めた月の消去（百万円）。期首の残る利益 − 期末の残る利益 ＝ 払い出した利益 − 受け入れた利益。"""
+        return math.fsum((s["out"][1] - s["out"][2]) - (s["recv"][1] - s["recv"][2]) for series in self.months.values() for s in series.values()) / M
 
     def inside_closed(self):
         """締めた月のグループ内の売買が、各社の利益の予算差に入っている分（会社の通貨）。"""
         out = defaultdict(list)
         for z in self.rows:
-            if self.inside(z) and z[2] <= self.n:
-                e, w, p = z[0], BUYER[z[4]], z[2]
+            if self.traded(z) and z[2] <= self.n:
+                e, w, p = z[0], self.buyers[z[4]], z[2]
                 if z[5] == "ACT":
                     out[e].append((z[7] - z[9]) / self.A(e, CCY[e], p))
                 else:
                     out[e].append(-(z[7] - z[9]) / self.B(e, CCY[e]))
                     out[w].append(self.bought(z) - z[9] / self.B(w, CCY[w]))
-        for m in self.months:
-            for k, s in m["series"].items():
-                w = BUYER[k.split("|")[1]]
+        for series in self.months.values():
+            for k, s in series.items():
+                w = self.buyers[k.split("|")[1]]
                 out[w].append(-(s["out"][3] - s["out"][2] / self.B(w, CCY[w])) / M)
         return {e: math.fsum(v) for e, v in out.items()}
 
     # --- 残りの月：グループ内の在庫の表 --------------------------------------
-    def inside_rest(self, k, volume, mv):
-        """残りの月の在庫の表。{月: 円の合計}と、画面に出す内訳。各社の側と消去の側を同じ表から出す。"""
-        if not self.pairs:                               # 使える組がない：連結調整は今の式のまま
-            return {p: (0.0, 0.0) for p in self.rest}, {"start": 0.0, "rows": []}
-        n, last = self.n, self.months[-1]["series"]
-        sold, future = defaultdict(float), defaultdict(float)
+    def stop(self, key, why, periods=()):
+        """在庫の表を作れない組で止める。別の値で代えない。"""
+        e, c, item = key.split("|")
+        raise fx_check.Hold([{"entity": e, "currency": self.tx(e, c), "kind": "在庫", "months": [month_of(self.y, p, LEAD[e]) for p in periods],
+                              "why": f"{calc.NAMES[e]}→{calc.NAMES[self.buyers[c]]}（取引先{c}）の製品{item}の、{why}" + (f"：{'、'.join(f'{self.y}年度第{p}期' for p in periods)}" if periods else "")}])
+
+    @functools.cached_property
+    def shelf(self):
+        """在庫の表のうち、ケースで変わらない部分。(買う会社の、締めた月の外部の販売数量, {組: (第n期の期末, 1個の内部の売価と原価, 使用量, 在庫の月数)}, 残りの月の予算の内部の利益)。"""
+        n, none = self.n, [0.0] * 4
+        sold, rows, planned, out, budget = defaultdict(float), defaultdict(list), defaultdict(set), {}, defaultdict(float)
         for key, item in self.b["items"].items():
             sold[key[0]] += math.fsum(v[0] for v in item["act"].values())
-        for (key, p), row in self.lines(self.b, k, volume).items():
-            future[key[0], p] += row[0]
-        state, unit, use, cover = {}, {}, {}, {}
-        for key, s in last.items():
-            e, c, m_ = key.split("|")
-            hist = [m["series"][key] for m in self.months]
-            state[key] = {g: list(v) for g, v in s["end"].items()}
-            rows = [z for z in self.rows if z[5] == "ACT" and z[0] == e and z[4] == c and z[3] == m_]
-            q = math.fsum(z[6] for z in rows)
-            use[key] = math.fsum(h["out"][0] for h in hist) / n
-            held = math.fsum(sum(v[0] for v in h["end"].values()) for h in hist) / n
-            cover[key] = held / use[key] if use[key] else 0.0
+        for z in self.inner[0]:
+            rows[f"{z[0]}|{z[4]}|{z[3]}"].append(z)
+        for z in self.inner[1]:
+            if z[7]:
+                planned[f"{z[0]}|{z[4]}|{z[3]}"].add(z[2])
+        for key in dict.fromkeys([*(x for series in self.months.values() for x in series), *sorted(planned)]):
+            e, c, _ = key.split("|")
+            hist = {p: series.get(key) or {"out": none, "end": {}} for p, series in self.months.items()}
+            state = {g: list(hist[n]["end"].get(g) or none) for g in STAGE}      # 締めた最後の月（第n期）の期末
+            q = math.fsum(z[6] for z in rows[key])
+            use = math.fsum(h["out"][0] for h in hist.values()) / n
+            held = math.fsum(h["end"][g][0] for h in hist.values() for g in STAGE if g in h["end"]) / n      # 3段階だけ
+            cover = held / use if use else 0.0
+            if not sold[self.buyers[c]]:
+                self.stop(key, f"買う会社（{calc.NAMES[self.buyers[c]]}）の、締めた月の外部の販売数量が0なので、残りの月の払い出しを決められない")
+            if not use and planned[key]:
+                self.stop(key, "締めた月の払い出しが0なのに、残りの月に内部売上の予算がある", sorted(planned[key]))
             t = self.tx(e, c)
-            # 1個あたり：取引の通貨の内部の売価と、売る会社の通貨の原価（締めた月の平均）
-            unit[key] = (math.fsum(z[8] for z in rows) * M / self.B(e, t) / q, math.fsum(z[10] for z in rows) * M / self.B(e, CCY[e]) / q) if q else (0.0, 0.0)
-        if self.rule["profit_rate"] == "forecast":       # 期首の在庫を、見通しのレートで評価し直す（差は営業利益の外）
+            # 1個あたり：取引の通貨の内部の売価と、売る会社の通貨の原価（締めた月の平均）。締めた月の数量が0なら None
+            unit = (math.fsum(z[8] for z in rows[key]) * M / self.B(e, t) / q, math.fsum(z[10] for z in rows[key]) * M / self.B(e, CCY[e]) / q) if q else None
+            out[key] = state, unit, use, cover
+        for z in self.inner[1]:
+            w = self.buyers[z[4]]
+            budget[z[2], z[0], "seller"] += (z[7] - z[9]) / self.B(z[0], CCY[z[0]])
+            budget[z[2], w, "buyer"] += self.bought(z) - z[9] / self.B(w, CCY[w])
+        return sold, out, budget
+
+    def inside_rest(self, lines, mv):
+        """残りの月の在庫の表（付録FのF5）。売る会社の側・買う会社の側・消去を、同じ表から出す。円の百万円、プラスは営業利益を増やす。lines は、そのケースの外部の売上（self.lines の結果）。
+        ({"opening", "closing": 残る内部の利益, "by_month": [{"period", "seller", "buyer", "elimination", "balance"}], "lag": 決算の月のずれの差, "lag_rows": その組×月ごとの行}, {会社（消去は ADJ）: 額})。"""
+        n, (sold, shelf, budget), future = self.n, self.shelf, defaultdict(float)
+        for (key, p), row in lines.items():
+            future[key[0], p] += row[0]
+        state, unit, use, cover = {key: {g: list(v) for g, v in x[0].items()} for key, x in shelf.items()}, *({key: x[i] for key, x in shelf.items()} for i in (1, 2, 3))
+        if self.rule["profit_rate"] == "forecast":       # 採らなかった案：期首の在庫を、見通しのレートで評価し直す（差は営業利益の外）
             for key, s in state.items():
-                e, c, _ = key.split("|")
-                w = BUYER[c]
+                w = self.buyers[key.split("|")[1]]
                 for v in s.values():
                     v[1] = v[3] * self.F(w, CCY[w], True, mv, n + 1)
-        start = math.fsum(profit(s) for s in state.values())
-        total, show, before = {}, [], start
-        budget = defaultdict(float)
-        for z in self.rows:
-            if z[5] == "PLN" and self.inside(z) and z[2] > n:
-                w = BUYER[z[4]]
-                budget[z[2], z[0], "sell"] += (z[7] - z[9]) / self.B(z[0], CCY[z[0]])
-                budget[z[2], w, "buy"] += self.bought(z) - z[9] / self.B(w, CCY[w])
+        before = math.fsum(profit(s) for s in state.values())
+        table, by, lag = {"opening": before / M, "closing": before / M, "by_month": [], "lag": 0.0}, defaultdict(list), []
         for p in self.rest:
-            side = []
+            side = {"seller": [], "buyer": []}
+
+            def put(kind, e, v):
+                side[kind].append(v)  # noqa: B023
+                by[e].append(v)
+
             for key in state:
-                e, c, _ = key.split("|")
-                w = BUYER[c]
-                fs, fb, ft = self.F(e, CCY[e], True, mv, p), self.F(w, CCY[w], True, mv, p), self.F(e, self.tx(e, c), True, mv, p)
+                e, c, item = key.split("|")
+                w, t = self.buyers[c], self.tx(e, c)
+                fs, fb, ft, fw = self.F(e, CCY[e], True, mv, p), self.F(w, CCY[w], True, mv, p), self.F(e, t, True, mv, p), self.F(w, t, True, mv, p)
                 out_q = use[key] * future[w, p] / (sold[w] / n)
                 now = sum(v[0] for v in state[key].values())
                 recv_q = max(0.0, cover[key] * out_q - now + out_q)
-                sale, cost = unit[key][0] * ft, unit[key][1] * fs
-                recv = [recv_q, recv_q * sale, recv_q * cost, recv_q * unit[key][0] * self.F(w, self.tx(e, c), True, mv, p) / fb]
+                if unit[key] is None and recv_q > TINY:
+                    self.stop(key, "締めた月の内部売上の数量が0で単価を決められないのに、残りの月に受け入れが要る", [p])
+                price, cost = unit[key] or (0.0, 0.0)
+                recv = [recv_q, recv_q * price * ft, recv_q * cost * fs, recv_q * price * fw / fb]      # この円の額を固定し、グループの外に売れるまで変えない
                 try:
-                    new, out, _ = move(state[key], recv, now + recv_q - out_q)
-                except ValueError:                       # 段階の割合を保てないほど減る月は、受け入れ0・割合どおりに出す
-                    share = out_q / (now + recv_q)
+                    new, out, _ = move(state[key], recv, max(0.0, now + recv_q - out_q))
+                except ValueError:                       # どこかの移す数量がマイナスになる月は、3段階を合わせた平均で払い出し、残りを同じ割合に分ける
+                    share = min(1.0, out_q / (now + recv_q))
                     pool = [sum(v[i] for v in state[key].values()) + recv[i] for i in range(4)]
                     out = [x * share for x in pool]
                     new = {g: [(x - o) * r for x, o in zip(pool, out)] for g, r in STAGE.items()}
                 state[key] = new
-                side += [(recv[1] - recv[2]) / M, -(out[3] - out[2] / self.B(w, CCY[w])) * fb / M]
+                put("seller", e, (recv[1] - recv[2]) / M)
+                put("buyer", w, -(out[3] - out[2] / self.B(w, CCY[w])) * fb / M)
+                lag.append({"entity": e, "partner": w, "customer": c, "product": item, "period": p, "currency": t, "quantity": recv_q, "price": price, "seller_rate": ft, "buyer_rate": fw, "value": recv_q * price * (ft - fw) / M})
             for (q, e, kind), v in budget.items():
                 if q == p:
-                    side.append((v if kind == "buy" else -v) * self.F(e, CCY[e], True, mv, p))
+                    put(kind, e, (v if kind == "buyer" else -v) * self.F(e, CCY[e], True, mv, p))
             after = math.fsum(profit(s) for s in state.values())
-            total[p] = (math.fsum(side), (before - after) / M)
-            show.append({"period": p, "companies": math.fsum(side), "elimination": (before - after) / M, "balance": after / M})
+            by["ADJ"].append((before - after) / M)
+            table["by_month"].append({"period": p, **{x: math.fsum(v) for x, v in side.items()}, "elimination": (before - after) / M, "balance": after / M})
             before = after
-        return total, {"start": start / M, "rows": show}
+        table["closing"], table["lag"], table["lag_rows"] = before / M, math.fsum(r["value"] for r in lag), lag      # lag は、もう上の3つに入っている額の、説明用の内訳。着地に足さない
+        return table, {e: math.fsum(v) for e, v in by.items()}
 
-    # --- 残りの月：契約リベート ----------------------------------------------
-    def contract_rebates(self, sales, mv):
-        """契約ごとの残りの額。{月: 円}と明細。sales は {(製品の鍵, 月): 取引の通貨の額}。
-        対象の売上は、その状態のレートで契約の通貨に直してから、段階を判定し直す（反例08）。"""
-        y, n, post, show = self.y, self.n, defaultdict(float), []
-        for c in self.det.get("contracts") or []:
-            sy, sp = c["start"]
-            ey, ep = c["end"]
-            if not (sy <= y <= ey) or c["entity"] in self.no_rebate:
-                continue
-            e, who, t = c["entity"], c["customer"], c["ccy"]
-            act, fc, own = defaultdict(float), defaultdict(float), self.tx(e, who)
-            for r in self.rows:
-                if r[0] == e and r[4] == who and r[5] == "ACT":
-                    act[r[2]] += r[7] * M / self.A(e, t, r[2])
-            for (key, p), v in sales.items():
-                if key[0] == e and key[1] == who:
-                    fc[p] += v * self.F(e, own, True, mv, p) / self.F(e, t, True, mv, p)
-            mine = [p for p in range(1, 13) if (sy < y or p >= sp) and (ey > y or p <= ep)]
-            closed = math.fsum(act[p] for p in mine if p <= n)
-            left = {p: fc[p] for p in mine if p > n}
-            # 計上済みは、この契約の番号のものだけ。前の集計期間の精算は、別の番号なので数えない（反例06）
-            paid = [(b[6], b[7]) for b in self.det.get("booked") or [] if b[8] == c["no"] and (b[0], b[1]) <= (y, n)]
-            before = after = 0.0
-            if sy < y:                                   # 前の年度に始まった契約：前の年度の月の売上も足す（反例07）
-                past = [r for r in self.d["pvm"] if r[1] == y - 1 and r[0] == e and r[4] == who and r[5] == "ACT" and r[2] >= sp]
-                if past:
-                    before = math.fsum(r[7] * M / (1.0 if t == "JPY" else self.det["rates"][str(y - 1)][e][t]["A"][r[2] - 1]) for r in past)
-                else:                                    # 2023年度だけは前の年度がないので、今年度の予算の同じ月と、標準の率で代える（推計）
-                    before = math.fsum(r[7] for r in self.rows if r[0] == e and r[4] == who and r[5] == "PLN" and r[2] >= sp) * M / self.B(e, t)
-                    paid.append((before * c["tiers"][1][1], self.B(e, t)))
-            if ey > y:                                   # 翌年度まで続く契約：翌年度の売上は、今年度の同じ月と同じと置く（推計）
-                after = math.fsum(act[p] if p <= n else fc[p] for p in range(1, ep + 1))
-            in_year = closed + math.fsum(left.values())
-            whole = before + in_year + after
-            annual = tiered(whole, c["tiers"], c["method"])
-            next_year = annual * after / whole if whole and self.rule["cross_year"] == "split" else 0.0
-            booked = math.fsum(a for a, _ in paid)
-            due = annual - next_year - booked            # 今年度に、これから計上する額
-            open_sales = math.fsum(left.values())
-            share = open_sales + (after if self.rule["cross_year"] == "all" else 0.0)
-            future = (annual - next_year) * share / (whole - (after if self.rule["cross_year"] == "split" else 0.0)) if whole else 0.0
-            late = due - future                          # 締めた月の分の過不足。マイナスは計上しすぎ
-            yen = 0.0
-            for p, v in left.items():                    # これからの分は、売上の月の属する四半期の末に計上する
-                q = min(12, 3 * math.ceil(p / 3))
-                part_ = future * v / open_sales * self.F(e, t, True, mv, q) if open_sales else 0.0
-                post[q] += part_
-                yen += part_
-            when = max(left) if left and late < 0 and self.rule["over_month"] == "last" else n + 1
-            changed = self.F(e, t, True, mv, when)
-            first = math.fsum(a * r for a, r in paid) / booked if booked else changed
-            rate = first if self.rule["over_rate"] == "booked" else changed
-            post[when] += late * rate
-            show.append({"no": c["no"], "ccy": t, "sales": whole, "annual": annual, "next_year": next_year, "booked": booked, "future": future, "late": late, "yen": (yen + late * rate) / M,
-                         "rate_gap": -late * (changed - first) / M,    # 変わった月のレートと、当初のレートの、営業利益の差額（百万円。プラスは、変わった月のレートの方が利益が多い）
-                         "rate_now": annual / whole if whole else 0.0, "near": [a for a, _ in c["tiers"] if a and abs(whole / a - 1) <= 0.01]})
-        return {p: v / M for p, v in post.items()}, show
-
-    # --- 続く割合 -------------------------------------------------------------
-    def keep(self, case, b, other, group):
-        """ケースの続く割合。続ける額ごとに、その額が利益を増やすか減らすかで向きを決める（反例04）。
-        増やす額は 上振れ100%・下振れ50%、減らす額は 上振れ50%・下振れ100%。"""
-        if case == "基本":
-            return Keep(calc.K_BASE)
-        if self.rule["case_sign"] == "group":
-            return Keep(calc._case_k(b, case))
-        by_item = self.rule["case_sign"] == "item"
-        q, u = defaultdict(float), defaultdict(float)
-        for key, item in b["items"].items():
-            who, m = key if by_item else key[0], calc._multiplier(item, 1.0)
-            for p in b["rest"]:
-                if p in item["v"] and item["kind"] != "out":
-                    bq, bs, _ = item["bud"][p]
-                    q[who] += bq * (m - 1) * (bs / bq - item["v"][p])
-                    u[who] -= bq * item["u"]
-        way = lambda v: calc._keep(case, v)
-        return Keep(way(group), {k: way(v) for k, v in q.items()}, {k: way(v) for k, v in u.items()}, {e: way(v) for e, v in other.items()}, by_item)
-
+    # --- 残りの月：外部の売上 ------------------------------------------------
     def lines(self, b, k, volume=0.0, material=0.0):
-        """本体の _lines と同じ。続く割合だけ、数量と単価で別の値を使える。"""
-        k = k if isinstance(k, Keep) else Keep(k)
+        """本体の _lines と同じ。"""
         out = {}
         for key, item in b["items"].items():
             if item["kind"] == "out":
                 continue
-            m = calc._multiplier(item, k.of(k.q, key))
+            m = calc._multiplier(item, k)
             for p in b["rest"]:
                 if p in item["v"]:
                     bq, bs, _ = item["bud"][p]
                     c, v = item["c"][p], item["v"][p]
-                    out[key, p] = (0.0 if p in item.get("lost", ()) else bq * m * (1 + volume), bs / bq - item["u"] * k.of(k.u, key) + c * material * calc.PASS_THROUGH * b["g"], v + c * material, b["r"][item["entity"]], bq, bs, v)
+                    out[key, p] = (0.0 if p in item.get("lost", ()) else bq * m * (1 + volume), bs / bq - item["u"] * k + c * material * calc.PASS_THROUGH * b["g"], v + c * material, b["r"][item["entity"]], bq, bs, v)
         return out
 
+    def sales(self, b, lines, material, cross):
+        """残りの月の外部の売上。{(製品の鍵, 期): (会社の通貨の百万, 取引の通貨の実額)}。cross は、取引の通貨 → 会社の通貨のレート。"""
+        out, items = {}, b["items"]
+        place = {key: (t, self.B(key[0], t), self.B(key[0], CCY[key[0]])) for key in items for t in (self.tx(*key[:2]),)}      # 取引の通貨と、2つの予算のレート
+        for (key, p), (qty, price, *_) in lines.items():
+            t, bt, bc = place[key]
+            x, add = cross(key[0], t, p), items[key]["c"][p] * material * calc.PASS_THROUGH * b["g"]      # 材料の転嫁分は、会社の通貨の単価に足す
+            sale = qty * ((price - add) / bt * x + add / bc)
+            out[key, p] = sale, sale / x * M
+        return out
+
+    def fragile(self, k, volume, material, usd, rebate, cons):
+        """基本の着地が計算できたあと、この組では途中で止まりうるか。ケースで止まり方が変わるのは、契約の売上がマイナスの月と、単価を決められない組への受け入れだけ。ほかの理由（明細・レート・方式など）は、どの組でも同じ。"""
+        if cons and any(x[1] is None for x in self.shelf[1].values()):
+            return True
+        if not rebate:
+            return False
+        lines = self.once("lines", True, k, volume, material, make=lambda: self.lines(self.b, k, volume, material))
+        cross = functools.cache(lambda e, t, p: self.F(e, t, True, usd, p) / self.F(e, CCY[e], True, usd, p))
+        month = defaultdict(float)
+        for (key, p), (_, v) in self.sales(self.b, lines, material, cross).items():
+            month[key[0], key[1], p] += v
+        return any(not v >= 0 for v in month.values())
+
     # --- 着地 ---------------------------------------------------------------
-    def landing(self, k=None, fx=True, rebate=True, cons=True, volume=0.0, material=0.0, usd=0.0, detail=False, one_side=False, part=None, split=None, case=None):
-        """part は為替の内訳用（リベートと連結調整を入れないときだけ）： tx＝取引のレートだけ ／ tr＝換算のレートだけを、予算から見通しに替える。
-        split も同じく、ケースの usd を、取引だけ・換算だけに掛ける。case を渡すと、続く割合を case から決める。"""
+    def landing(self, k, fx=True, rebate=True, cons=True, volume=0.0, material=0.0, usd=0.0, detail=False, part=None, split=None):
+        """続く割合 k の着地。ケースごとの割合は calc._case_k が決める（ここでは決めない）。
+        part は為替の内訳用（リベートと連結調整を入れないときだけ）： tx＝取引のレートだけ ／ tr＝換算のレートだけを、予算から見通しに替える。
+        split も同じく、ケースの usd を、取引だけ・換算だけに掛ける。"""
         if self.closed_year:
-            return (self.final, {"notices": self.notices, "note": "全部締まった年度なので、実績"}) if detail else self.final
-        if self.rule["rebate"] == "rate":
-            sample, rebate = rebate, False
-        else:
-            sample = False
+            return (self.final, {**self.closed(rebate), "note": "全部締まった年度なので、実績"}) if detail else self.final
         assert (part is None and split is None) or not (rebate or cons)
+        self.check(rebate, cons)
+        go = lambda full: self.once(full, k, volume, material, usd, bool(fx), bool(rebate), bool(cons), part, split, make=lambda: self._landing(k, volume, material, usd, fx, rebate, cons, full, part, split))  # noqa: E731
+        if not detail:
+            return go(False)
+        total, info = go(True)
+        return total, self._apart(info)
+
+    @staticmethod
+    def _apart(info):
+        """詳細の写し。受け取った側が書き足しても、控えは変わらない。"""
+        rows = lambda x: [dict(r) for r in x]  # noqa: E731
+        out = {q: dict(v) if isinstance(v, dict) else v for q, v in info.items()}
+        if "deal" in out:
+            out["deal"].update(rows=rows(out["deal"]["rows"]), waiting=rows(out["deal"]["waiting"]))
+        if "stock" in out:
+            out["stock"]["by_month"], out["lag_rows"] = rows(out["stock"]["by_month"]), rows(out["lag_rows"])
+        return out
+
+    def _landing(self, k, volume, material, usd, fx, rebate, cons, detail, part, split):
         b = self.b if fx or rebate or cons else self.b0
-        terms, by, own, trade, info = defaultdict(list), defaultdict(list), defaultdict(list), defaultdict(list), {}
+        terms, by, own, trade, info, gone = defaultdict(list), defaultdict(list), defaultdict(list), defaultdict(list), {}, []
         other, group = self.other(fx, rebate, cons)
-        if one_side:                                     # 参考：消去の側だけを替えた誤りの計算
-            other, group = self.other(fx, rebate, False)[0], group
-        k = Keep(k) if case is None else self.keep(case, b, {e: v * self.F(e, CCY[e], fx, 0.0) for e, v in other.items()}, group)
         mt, mr = (usd if fx and split != "tr" else 0.0), (usd if fx and split != "tx" else 0.0)
         mv = usd if fx else 0.0
 
+        @functools.cache
         def f(e, p):                                     # 会社の通貨 → 円
             return self.B(e, CCY[e]) if part == "tx" else self.F(e, CCY[e], fx, mr, p)
 
+        @functools.cache
         def cross(e, t, p):                              # 取引の通貨 → 会社の通貨
             return self.B(e, t) / self.B(e, CCY[e]) if part == "tr" else self.F(e, t, fx, mt, p) / self.F(e, CCY[e], fx, mt, p)
 
         for p in self.rest:
             terms[p].append(self.op("CONS", "PLN", p) - math.fsum(self.op(e, "PLN", p) for e in ES))
             for e in ES:
-                two = [self.op(e, "PLN", p) / self.B(e, CCY[e]) * f(e, p), other[e] / self.n * k.other(e) * f(e, p)]
+                two = [self.op(e, "PLN", p) / self.B(e, CCY[e]) * f(e, p), other[e] / self.n * k * f(e, p)]
                 terms[p] += two
                 by[e] += two
                 own[e, p] += two
-            terms[p].append(group / self.n * k.all)
+            terms[p].append(group / self.n * k)
         contract_sales = {}
-        for (key, p), (qty, price, v2, r, bq, bs, v) in self.lines(b, k, volume, material).items():
-            e, c = key[:2]
-            t, item, r = self.tx(e, c), b["items"][key], self.r(e, rebate)
-            add = item["c"][p] * material * calc.PASS_THROUGH * b["g"]          # 材料の転嫁分は、会社の通貨の単価に足す
-            sale = qty * ((price - add) / self.B(e, t) * cross(e, t, p) + add / self.B(e, CCY[e]))
-            contract_sales[key, p] = sale / cross(e, t, p) * M
-            terms[p].append((sale * (1 - r) - (qty * v2 + bs - bq * v) / self.B(e, CCY[e])) * f(e, p))
-            by[e].append(terms[p][-1])
-            trade[e, "sales"].append(sale * (1 - r) * f(e, p))
-            own[e, p].append(terms[p][-1])
+        lines = self.once("lines", b is self.b, k, volume, material, make=lambda: self.lines(b, k, volume, material))
+        sales = self.once("sales", b is self.b, k, volume, material, usd, bool(fx), part, split, make=lambda: self.sales(b, lines, material, cross))
+        rate, local = {e: self.r(e, rebate) for e in ES}, {e: self.B(e, CCY[e]) for e in ES}
+        for (key, p), (qty, price, v2, _, bq, bs, v) in lines.items():
+            e, (sale, own_) = key[0], sales[key, p]
+            r, yen, bc = rate[e], f(e, p), local[e]
+            contract_sales[key, p] = own_
+            profit_ = (sale * (1 - r) - (qty * v2 + bs - bq * v) / bc) * yen
+            terms[p].append(profit_)
+            by[e].append(profit_)
+            trade[e, "sales"].append(sale * (1 - r) * yen)
+            own[e, p].append(profit_)
         if rebate:
-            post, info["rebate"] = self.contract_rebates(contract_sales, mv)
-            info["rate_gap"] = math.fsum(c["rate_gap"] for c in info["rebate"])
+            import rebates                               # 入れるときだけ読む
+            # 在庫を入れても入れなくても、契約リベートは同じ
+            post, info["deal"] = self.once("deal", k, volume, material, usd, bool(fx), split, make=lambda: rebates.landing(self, contract_sales, mv))
             for p, v in post.items():
                 terms[p].append(-v)
-        elif sample and detail:                          # (B) 契約の計算は見本として並べるだけで、着地には入れない
-            info["rebate_sample"] = self.contract_rebates(contract_sales, mv)[1]
-        if b["u_month"] in self.rest:                    # 割合で計算する会社の、未計上の控除
+            for c in info["deal"]["rows"]:
+                by[c["entity"]] += [-c[q] for q in ("past", "closed", "unbooked", "future")]
+        if b["u_month"] in self.rest:                    # 未計上の控除。契約リベートを入れるときは0
             for e in ES:
                 cut = -self.r(e, rebate) * math.fsum(self.pl[e, p, "ACT", "REV_EXT"] for p in range(b["q"] + 1, self.n + 1))
                 terms[b["u_month"]].append(cut)
                 by[e].append(cut)
                 own[e, b["u_month"]].append(cut)
         if cons:
-            table, info["inventory"] = self.inside_rest(k, volume, mv)
-            for p, (side, elim) in table.items():
-                terms[p] += [elim] if one_side else [side, elim]
+            table, owner = self.inside_rest(lines, mv)
+            for q in table["by_month"]:
+                terms[q["period"]] += [q["seller"], q["buyer"], q["elimination"]]
+            for e, v in owner.items():
+                by[e].append(v)
         if fx:
-            for z in self.rows:                          # グループ内の売買の為替。数量は予算のまま（増減は在庫の表で扱う）
-                if z[5] == "PLN" and self.traded(z) and z[2] > self.n and not (cons and not one_side and self.inside(z)):
-                    e, w, p, t = z[0], BUYER[z[4]], z[2], self.tx(z[0], z[4])
-                    sold = (z[7] / self.B(e, t) * cross(e, t, p) - z[7] / self.B(e, CCY[e])) * f(e, p)
-                    paid = (z[7] / self.B(e, t) * cross(w, t, p) - self.bought(z)) * f(w, p)
-                    terms[p] += [sold, -paid]
-                    by[e].append(sold)
-                    by[w].append(-paid)
-                    trade[e, "sales"].append(sold)
-                    trade[w, "purchases"].append(-paid)
-                    own[e, p].append(sold)
-                    own[w, p].append(-paid)
+            for z in self.inner[1]:                      # グループ内の売買の為替。数量は予算のまま（増減は在庫の表で扱う）
+                e, w, p, t = z[0], self.buyers[z[4]], z[2], self.tx(z[0], z[4])
+                sold = (z[7] / self.B(e, t) * cross(e, t, p) - z[7] / self.B(e, CCY[e])) * f(e, p)
+                paid = (z[7] / self.B(e, t) * cross(w, t, p) - self.bought(z)) * f(w, p)
+                if cons:                                 # 在庫の表から出すので、ここでは足さない（足さなかった額は、内訳の「外した分」に入る）
+                    gone += [-sold, paid]
+                    continue
+                terms[p] += [sold, -paid]
+                by[e].append(sold)
+                by[w].append(-paid)
+                trade[e, "sales"].append(sold)
+                trade[w, "purchases"].append(-paid)
+                own[e, p].append(sold)
+                own[w, p].append(-paid)
         for p in self.rest:                              # 今の式の、ドルの感応度。為替を組み込まない会社の分だけ
             terms[p].append(math.fsum(self.exposure(e) for e in ES if not fx) * b["e"] * usd)
         total = math.fsum([b["actual"], *(x for v in terms.values() for x in v)])
         if not detail:
             return total
+        if cons:
+            old, whole = self.other(fx, rebate, False)   # 続く差から外した分と、残りの月のグループ内の為替から外した分
+            gone += [(other[e] - old[e]) / self.n * k * f(e, p) for e in ES for p in self.rest] + [(group - whole) / self.n * k * len(self.rest)]
+            info["lag_rows"] = table["lag_rows"]         # 決算の月のずれの差（stock の lag）の根拠。組×月ごと
+            info["stock"] = self.stock(table, gone, total - self.landing(k, fx, rebate, False, volume, material, usd, detail=True)[0])
         info.update(notices=self.notices, own={k: math.fsum(v) for k, v in own.items()}, trade={k: math.fsum(v) for k, v in trade.items()}, by={e: math.fsum(v) for e, v in by.items()}, other=other, group=group, keep=k, months={p: math.fsum(v) for p, v in terms.items()})
         return total, info
+
+    @staticmethod
+    def stock(table, gone, diff):
+        """在庫を入れた差の内訳（受け渡しの表の rules.stock の元）。diff は、在庫を入れた着地と入れない着地の差。別々に出した4つの合計と合わなければ止める。"""
+        side = {q: math.fsum(x[q] for x in table["by_month"]) for q in ("seller", "buyer", "elimination")}
+        out = {"diff": diff, **side, "removed": math.fsum(gone), "lag": table["lag"], "opening": table["opening"], "closing": table["closing"], "by_month": table["by_month"]}
+        whole = math.fsum([*side.values(), out["removed"]])
+        if not abs(whole - diff) <= 1e-6:
+            raise ValueError(f"在庫の表の内訳の合計（{whole:.6f}百万円）が、2つの着地の差（{diff:.6f}百万円）と合いません")
+        return out
 
     def exposure(self, e):
         """今の式の、1円動いたときの額の元（月平均、会社ごと）。3社の合計は b["exposure"]。"""
@@ -585,44 +672,10 @@ class Model:
         out = [[], []]
         for z in self.rows:
             if self.traded(z) and (z[5] == "ACT" or z[2] > self.n):         # 締めた月は実績の数量、残りの月は予算の数量
-                e, w = z[0], BUYER[z[4]]
+                e, w = z[0], self.buyers[z[4]]
                 t = self.tx(e, z[4])
                 out[z[2] > self.n].append(z[8] / self.B(e, t) * (self.B(w, t) - self.B(e, t)) / self.B(w, CCY[w]) * (self.F(w, CCY[w], True, 0.0, z[2]) if z[2] > self.n else math.fsum(self.F(w, CCY[w], True, 0.0, p) for p in self.rest) / len(self.rest)))
         return math.fsum(out[0]), math.fsum(out[1])
-
-    def cases(self, **flags):
-        """3ケース。継続率 → 数量 → 材料 → 為替の順に、1つずつ替える。"""
-        if self.closed_year:
-            return {c: {"landing": self.final, "carry": 0.0, "volume": 0.0, "material": 0.0, "fx": 0.0} for c in calc.CASES}
-        base, out = self.landing(case="基本", **flags), {}
-        for case in calc.CASES:
-            volume, material, usd = calc.SHIFT[case]
-            go = lambda **x: self.landing(case=case, **x, **flags)
-            s = [base, go(), go(volume=volume), go(volume=volume, material=material)]
-            last, yen = go(volume=volume, material=material, usd=usd), usd
-            if usd and self.rule["fx_side"] == "better" and (flags.get("fx", True)):
-                back = go(volume=volume, material=material, usd=-usd)
-                if (back > last) == (case == "上振れ") and back != last:
-                    last, yen = back, -usd
-            s.append(last)
-            out[case] = {"landing": last, **{name: s[i + 1] - s[i] for i, name in enumerate(("carry", "volume", "material", "fx"))}, "yen": "円安" if yen > 0 else "円高" if yen < 0 else ""}
-        return out
-
-    def alerts(self, cases):
-        """上振れ≧基本≧下振れでない所と、段階まで1%以内の契約（反例04・10）。"""
-        if self.closed_year:
-            return []
-        up, mid, low = (cases[c] for c in ("上振れ", "基本", "下振れ"))
-        out = []
-        if not up["landing"] >= mid["landing"] >= low["landing"]:
-            out.append("着地の順番が 上振れ≧基本≧下振れ になっていない")
-        if up["carry"] < -1e-6 or low["carry"] > 1e-6:
-            out.append(f"続く割合だけの向きが逆（上振れ{up['carry']:+.1f}、下振れ{low['carry']:+.1f}百万円）")
-        info = self.landing(case="基本", detail=True)[1]
-        for c in info.get("rebate") or []:
-            if c["near"]:
-                out.append(f"契約 {c['no']} は、段階（{c['near'][0]:,}）まで1%以内")
-        return out
 
     def fx_split(self, k, usd):
         """円に対するレートを usd だけ動かしたときの着地の差の内訳。4つの合計は着地の差と一致する（反例09）。"""
@@ -634,54 +687,6 @@ class Model:
         return {"取引": tx, "換算": tr, "重なった分": both - tx - tr, "リベート": reb, "連結調整の為替": total - both - reb, "合計": total}
 
 
-class Keep:
-    """続く割合。会社（または取引先×製品）ごとに、数量・単価・そのほかの差で別の値を持てる。"""
-    def __init__(self, k, q=None, u=None, o=None, by_item=False):
-        self.all, self.q, self.u, self.o, self.by_item = k, q or {}, u or {}, o or {}, by_item
-
-    def of(self, table, key):
-        return table.get(key if self.by_item else key[0], self.all)
-
-    def other(self, e):
-        return self.o.get(e, self.all)
-
-
-def late_rebates(data, detail, y):
-    """全部締まった年度の、契約どおりの額と計上の差（百万円）。今年度に終わる契約だけ。"""
-    out = []
-    for c in detail.get("contracts") or []:
-        if c["end"][0] != y:
-            continue
-        rows = [r for r in data["pvm"] if r[0] == c["entity"] and r[4] == c["customer"] and r[5] == "ACT" and c["start"] <= [r[1], r[2]] <= c["end"]]
-        if len({(r[1], r[2]) for r in rows}) < 12:
-            continue                                     # 前の年度の実績がない契約は計算できない
-        try:
-            rate = lambda yy, p: 1.0 if c["ccy"] == "JPY" else detail["rates"][str(yy)][c["entity"]][c["ccy"]]["A"][p - 1]
-            due = tiered(math.fsum(r[7] * M / rate(r[1], r[2]) for r in rows), c["tiers"], c["method"]) - math.fsum(b[6] for b in detail["booked"] if b[8] == c["no"])
-            out.append((c["no"], due * rate(y, c["end"][1]) / M))
-        except (KeyError, TypeError):
-            continue
-    return out
-
-
-def forecast(data, detail, y, n, outlook=OUTLOOK, rules=None):
-    """画面の入口。3ケースと、「簡易」にした会社の知らせを必ず一緒に返す。"""
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        m = Model(data, detail, y, n, outlook, rules)
-    cases = m.cases()
-    return {"cases": cases, "alerts": m.alerts(cases), "notices": m.notices, "label": "簡易を含む" if any(x["treat"].startswith("簡易") for x in m.notices) else "", "note": NOTE}
-
-
-def tiered(sales, tiers, method):
-    """段階リベートの年額（部品の rebate_amount と同じ決まり）。"""
-    if sales < 0:
-        raise ValueError("集計期間の対象の売上の合計がマイナスです")
-    if method == "all":
-        return sales * [r for a, r in tiers if sales >= a][-1]
-    return math.fsum(r * (min(sales, tiers[i + 1][0] if i + 1 < len(tiers) else math.inf) - a) for i, (a, r) in enumerate(tiers) if sales > a)
-
-
 def actual_year(data, y):
     """答え合わせだけに使う、年間の連結の営業利益。"""
     return math.fsum(r[5] for r in data["pl"] if r[0] == "CONS" and r[1] == y and r[3] == "ACT" and r[4] in calc.OP)
@@ -690,8 +695,9 @@ def actual_year(data, y):
 def roll(state, recv, to_wip, to_fg, sold):
     """3段階の在庫の1か月。額は平均で移す。ベクトルは［数量, 円の内部売価, 円の原価, 買う会社の通貨の内部売価］。"""
     def issue(total, n):
-        assert -1e-9 <= n <= total[0] + 1e-6, "在庫不足"
-        s = 0.0 if total[0] == 0 else min(1.0, n / total[0])
+        if not -TINY <= n <= total[0] + TINY:
+            raise ValueError("在庫の数量が足りません")
+        s = min(1.0, n / total[0]) if n > 0 and total[0] > 0 else 0.0
         out = [x * s for x in total]
         return out, [x - o for x, o in zip(total, out)]
     add = lambda a, b: [x + z for x, z in zip(a, b)]
@@ -708,7 +714,7 @@ def move(state, recv, end):
     to_wip = q["parts"] + recv[0] - goal["parts"]
     to_fg = to_wip + q["wip"] - goal["wip"]
     sold = to_fg + q["fg"] - goal["fg"]
-    if min(to_wip, to_fg, sold) < -1e-6:
+    if min(to_wip, to_fg, sold) < -TINY:
         raise ValueError("払い出しがマイナスになりました")
     new, out = roll(state, recv, max(0, to_wip), max(0, to_fg), max(0, sold))
     return new, out, (to_wip, to_fg, sold)
@@ -733,7 +739,7 @@ def gap_in_budget(m, k):
     out = defaultdict(list)
     for z in m.rows:
         if m.traded(z) and (z[5] == "ACT" or z[2] > m.n):
-            e, w = z[0], BUYER[z[4]]
+            e, w = z[0], m.buyers[z[4]]
             t = m.tx(e, z[4])
             v = z[8] / m.B(e, t) * (m.B(w, t) - m.B(e, t)) / m.B(w, CCY[w]) * m.F(w, CCY[w], True, 0.0)
             out[w].append(v if z[5] == "PLN" else -v / m.n * len(m.rest) * k)
@@ -745,23 +751,25 @@ NAMES_OF_PARTS = {"stop": "締めた月の為替の差を、続く分から外�
 
 
 def parts(data, y, n, k, table=None, outlook=OUTLOOK, rules=None, volume=0.0, material=0.0, usd=0.0):
-    """着地に入れた為替の内訳（続く割合 k。ケースの前提も渡せる）。{"parts": {内訳: {会社か group: 額}}, "currency": {通貨: {会社か group: 額}}}。どちらも、合計は着地の「為替」と一致する。"""
+    """着地に入れた為替の内訳（続く割合 k。ケースの前提も渡せる）。{"parts": {内訳: {会社か group: 額}}, "currency": {通貨: {会社か group: 額}}}。どちらも、合計は着地の「為替」と一致する。
+    付録FのF1のとおり、契約リベートも在庫も入れない着地 L(切, 切) の側で計算する。"""
     only = {"rebate": False, "cons": False}
     t = TABLE if table is None else table
 
-    def go(o=outlook, live=None, part=None, fx=True, **r):
-        m = Model(data, t, y, n, o, {**(rules or {}), **r})
-        m.live = live
-        i = m.landing(k, fx=fx, part=part, detail=True, volume=volume, material=material, usd=usd if fx else 0.0, **only)[1]
+    m = Model(data, t, y, n, outlook, rules)
+
+    def go(o=None, live=None, part=None, fx=True, **r):
+        turned = m.turned(o, **r)
+        turned.live = live
+        i = turned.landing(k, fx=fx, part=part, detail=True, volume=volume, material=material, usd=usd if fx else 0.0, **only)[1]
         return {**i["by"], "group": i["group"] / n * (12 - n) * k, "trade": i["trade"]}
 
     who = (*ES, "group")
     minus = lambda a, b: {e: a.get(e, 0.0) - b.get(e, 0.0) for e in who}
-    m = Model(data, t, y, n, outlook, rules)
     body, stop = go(fx=False), go("budget", fixed_months="flat")
     tx, tr, flat, full = go(part="tx", fixed_months="flat"), go(part="tr", fixed_months="flat"), go(fixed_months="flat"), go()
     b = gap_in_budget(m, k)
-    seen = {w: math.fsum(v for z in m.rows if m.traded(z) and z[5] == "PLN" and z[2] > n and BUYER[z[4]] == w
+    seen = {w: math.fsum(v for z in m.rows if m.traded(z) and z[5] == "PLN" and z[2] > n and m.buyers[z[4]] == w
                          for v in [z[8] / m.B(z[0], m.tx(z[0], z[4])) * (m.B(w, m.tx(z[0], z[4])) - m.B(z[0], m.tx(z[0], z[4]))) / m.B(w, CCY[w]) * m.F(w, CCY[w], True, 0.0)]) for w in ES}
     p = {"stop": minus(stop, body), "budget": {e: b.get(e, 0.0) for e in who}, "tx": minus(tx, stop), "tr": minus(tr, stop)}
     p["stop"] = {e: v - (b.get(e, 0.0) - seen.get(e, 0.0)) for e, v in p["stop"].items()}    # 会社差のうち、締めた月の分
@@ -814,7 +822,7 @@ def evidence(m, k):
     for z in m.rows:
         if not m.traded(z):
             continue
-        e, w, t, p = z[0], BUYER[z[4]], m.tx(z[0], z[4]), z[2]
+        e, w, t, p = z[0], m.buyers[z[4]], m.tx(z[0], z[4]), z[2]
         if z[5] == "PLN" and p > n:
             flow[e, "sales", t, p].append(z[7] / B(e, t))
             flow[w, "purchases", t, p].append(-z[7] / B(e, t))
@@ -891,31 +899,55 @@ def evidence(m, k):
     return {q: {e: {"value": math.fsum(r["value"] for r in x), "formula": EVIDENCE, "source": "、".join(dict.fromkeys(z for r in x for z in r["source"].split("、"))), "pieces": x} for e, x in row.items()} for q, row in cell.items()}
 
 
-def sensitivity(data, y, n, k, table=None, outlook=OUTLOOK, rules=None):
-    """見通しのレートを少し動かしたときの、着地の差（会社ごと）。もう過ぎた月は動かさない。
+def near_tiers(b):
+    """売上の見込みが、契約の段階まで1%以内にある契約。3つのケースそれぞれについて、当てはまる段階を全部。b は calc._prep の結果で、契約リベートを入れていなければ []。
+    [{"case", "no", "entity", "customer", "currency", "near": [段階の金額（契約の通貨）], "to_next": 次の段階までの残りか None}]。判定期間の全部の月が締まった契約は、率が動かないので出さない。"""
+    m, o = b["fx"], b["settings"]
+    if not m or not o["rebate"] or m.closed_year:
+        return []
+    out = []
+    for case in calc.CASES:
+        volume, material, usd = calc.SHIFT[case]
+        info = m.landing(calc._case_k(b, case), fx=o["fx"], rebate=True, cons=False, volume=volume, material=material, usd=usd, detail=True)[1]
+        out += [{"case": case, **{q: r[q] for q in ("no", "entity", "customer", "currency", "near", "to_next")}} for r in info["deal"]["rows"] if r["near"] and r["status"] != "確定"]
+    return out
+
+
+def _moved(before, after):
+    """2つの着地 (合計, 詳細) の差を、会社ごと（連結だけの分は ADJ）に分ける。会社ごとの合計が、着地の差と合わなければ止める。"""
+    out = {e: after[1]["by"].get(e, 0.0) - before[1]["by"].get(e, 0.0) for e in (*ES, "ADJ") if e in ES or e in after[1]["by"]}
+    if not abs(math.fsum(out.values()) - (after[0] - before[0])) <= 1e-6:
+        raise ValueError(f"感応度の会社ごとの合計（{math.fsum(out.values()):.6f}百万円）が、着地の差（{after[0] - before[0]:.6f}百万円）と合いません")
+    return out
+
+
+def sensitivity(data, y, n, k, table=None, outlook=OUTLOOK, rules=None, rebate=None, cons=None):
+    """見通しのレートを少し動かしたときの、着地の差（会社ごと。在庫を入れるときは、連結だけの分の ADJ も）。もう過ぎた月は動かさない。
+    契約リベート・在庫を入れた着地どうし（入れない設定なら、入れない着地どうし）の差。rebate・cons を渡さなければ、calc.SETTINGS のとおり。
     yen＝1ドルが1円の円安（ドルに対する元・ペソの率はそのまま） ／ peso＝1ドルが1ペソのペソ安（円／ドルはそのまま）"""
-    t, only = TABLE if table is None else table, {"rebate": False, "cons": False}
-    f = {c: v for c, v in Model(data, t, y, n, outlook, rules).f0.items() if c != "JPY"}
+    t, used = TABLE if table is None else table, {q: calc.SETTINGS[q] if v is None else v for q, v in (("rebate", rebate), ("cons", cons))}
+    m = Model(data, t, y, n, outlook, rules)
+    f = {c: v for c, v in m.f0.items() if c != "JPY"}
     if "USD" not in f:
         return None                                      # 予算のレートのままなど、全社で1つの見通しのレートがない
-    go = lambda rates: Model(data, t, y, n, rates, rules).landing(k, detail=True, **only)[1]["by"]
+    go = lambda rates: m.turned(rates).landing(k, detail=True, **used)
     base = go(f)
     moved = {"yen": {c: v * (1 + 1 / f["USD"]) for c, v in f.items()}}
     if "MXN" in f:
         moved["peso"] = {**f, "MXN": f["USD"] / (f["USD"] / f["MXN"] + 1)}
-    return {name: {e: v - base[e] for e, v in go(r).items()} for name, r in moved.items()}
+    return {name: _moved(base, go(r)) for name, r in moved.items()}
 
 
 def peso_strong(b, k, step=1.0):
-    """1ドルが step ペソ下がるペソ高（円とドルは動かさない）のときの、着地の差。{"rates": [前, 後]（1ドルあたりのペソ）, "by": {会社: 額}}。もう過ぎた月は動かさない。計算できない設定なら None。"""
-    m = b["fx"]
-    f = {c: v for c, v in m.f0.items() if c != "JPY"} if m and b["settings"]["fx"] else {}
+    """1ドルが step ペソ下がるペソ高（円とドルは動かさない）のときの、着地の差。着地は、sensitivity と同じく、設定のとおりに契約リベート・在庫を入れたもの。
+    {"rates": [前, 後]（1ドルあたりのペソ）, "by": {会社（連結だけの分は ADJ）: 額}}。もう過ぎた月は動かさない。計算できない設定なら None。"""
+    m, o = b["fx"], b["settings"]
+    f = {c: v for c, v in m.f0.items() if c != "JPY"} if m and o["fx"] else {}
     if not {"USD", "MXN"} <= set(f) or f["USD"] / f["MXN"] <= step:
         return None
     now = f["USD"] / f["MXN"]
-    go = lambda rates: Model(m.d, m.det, m.y, m.n, rates, m.rule).landing(k, detail=True, rebate=False, cons=False)[1]["by"]  # noqa: E731
-    base, moved = go(f), go({**f, "MXN": f["USD"] / (now - step)})
-    return {"rates": [now, now - step], "by": {e: moved[e] - base[e] for e in ES}}
+    go = lambda rates: m.turned(rates).landing(k, detail=True, rebate=o["rebate"], cons=o["cons"])  # noqa: E731
+    return {"rates": [now, now - step], "by": _moved(go(f), go({**f, "MXN": f["USD"] / (now - step)}))}
 
 
 def page(b):
@@ -924,7 +956,8 @@ def page(b):
     if not m or not o["fx"]:
         return None
     k, call = calc.K_BASE, (m.d, m.y, m.n, calc.K_BASE, m.det, o["outlook"])
-    p, s = parts(*call), sensitivity(*call)
+    rules = {"material_base": m.rule["material_base"]}
+    p, s = parts(*call, rules=rules), sensitivity(*call, rules=rules, rebate=o["rebate"], cons=o["cons"])
     adj = lambda v: {("ADJ" if e == "group" else e): x for e, x in v.items()}
     after = {c: calc._landing_body(b, calc._case_k(b, c), *calc.SHIFT[c][:2])[0] for c in calc.CASES}
     fx = {c: calc._added(b, calc._case_k(b, c), *calc.SHIFT[c])[0][0] for c in calc.CASES}
@@ -934,9 +967,9 @@ def page(b):
         if c == "own":
             continue
         known = [q for q, x in market.items() if q <= here and fx_check._part(x, c)] if o["outlook"] == "calendar" else []
-        when = known[-1] if known else here
+        when = max(known) if known else here              # 表の並び順には頼らない
         rates[c] = {"rate": v, "month": [int(x) for x in when.split("-")], "source": "company" if isinstance(o["outlook"], dict) else "market", "estimated": when != here or o["outlook"] not in ("calendar",) and not isinstance(o["outlook"], dict),
-                    "budget": {e: m.B(e, c) for e in ES if c in m.rt.get(e, {}) and (c == CCY[e] or c in {m.tx(z[0], z[4]) for z in m.rows if z[0] == e or m.traded(z) and BUYER[z[4]] == e})}}
+                    "budget": {e: m.B(e, c) for e in ES if c in m.rt.get(e, {}) and (c == CCY[e] or c in {m.tx(z[0], z[4]) for z in m.rows if z[0] == e or m.traded(z) and m.buyers[z[4]] == e})}}
     # 1ドルがその通貨でいくらか。stronger は、予算と比べて、その通貨がドルに対して何割高いか（0.081＝8.1%高い）
     per = {}
     for e in ES:
